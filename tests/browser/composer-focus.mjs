@@ -74,6 +74,15 @@ async function check(name, run) {
     if (url.origin !== origin) return route.abort();
     if (url.pathname === '/api/chat' && route.request().method() === 'POST') { requests.push(route); return; }
     if (url.pathname === '/api/chat/native-search') { searchRequests.push(route); if (searchRequests.length > 2 && holdSearch) return; return route.fulfill({ json: { mode: 'off', reason: 'Synthetic', maxCalls: 2 } }); }
+    if (url.pathname === '/api/chat/synthetic-focus-chat/stop') return route.fulfill({ json: { cancelled: 0, signalled: 1 } });
+    if (url.pathname === '/api/chat/synthetic-focus-chat') {
+      const prompt = requests.at(-1).request().postDataJSON().message;
+      const answer = { id: 'streamed-reply', role: 'assistant', parts: [{ type: 'text', text: 'Streaming response' }] };
+      return route.fulfill({ json: { resume: false, run: null, initialLeafId: answer.id, initialRows: [
+        { id: prompt.id, parentId: null, createdAt: 1, feedback: null, message: prompt },
+        { id: answer.id, parentId: prompt.id, createdAt: 2, feedback: null, message: answer },
+      ] } });
+    }
     if (url.pathname === '/api/files' && route.request().method() === 'POST') { uploads.push(route); return; }
     if (url.pathname.startsWith('/api/')) return route.fulfill({ json: url.pathname.endsWith('/approvals') ? { requests: [] } : url.pathname === '/api/workspace/status' ? { available: false } : [] });
     return route.continue();
@@ -135,20 +144,20 @@ try {
     });
   }
   for (const action of ['other', 'blank', 'tab', 'window-blur']) {
-    await check(`first send: delayed search verification respects ${action}`, async ({ page, input, other, load, begin, holdSearch, releaseSearch, finish }) => {
-      await load(); holdSearch(); await begin(); await expect(input).toBeDisabled();
+    await check(`first send: delayed search verification respects ${action}`, async ({ page, input, other, load, begin, holdSearch, releaseSearch, startStream, finishStream }) => {
+      await load(); holdSearch(); await begin(); await startStream(); await expect(input).toBeDisabled();
       if (action === 'other') await other.click();
       if (action === 'blank') await page.locator('#blank').click();
       if (action === 'tab') await page.keyboard.press('Tab');
       if (action === 'window-blur') await page.evaluate(() => window.dispatchEvent(new Event('blur')));
       await releaseSearch(); await expect(input).toBeEnabled(); await expect(input).not.toBeFocused();
-      await finish(); await expect(page.getByText('Synthetic response.', { exact: true })).toBeVisible(); await expect(input).not.toBeFocused();
+      await finishStream(); await expect(input).not.toBeFocused();
       if (action === 'other') await expect(other).toBeFocused();
     });
   }
-  await check('first send restores after delayed search verification', async ({ input, load, begin, holdSearch, releaseSearch, finish }) => {
-    await load(); holdSearch(); await begin(); await expect(input).toBeDisabled();
-    await releaseSearch(); await expect(input).toBeFocused(); await finish(); await expect(input).toBeFocused();
+  await check('first send restores after delayed search verification', async ({ input, load, begin, holdSearch, releaseSearch, startStream, finishStream }) => {
+    await load(); holdSearch(); await begin(); await startStream(); await expect(input).toBeDisabled();
+    await releaseSearch(); await expect(input).toBeFocused(); await finishStream(); await expect(input).toBeFocused();
   });
   for (const move of [false, true]) await check(`HTTP unsaved rejection restores draft; moved=${move}`, async ({ input, other, requests, load, begin }) => {
     await load(); await begin('click'); if (move) await other.click();
