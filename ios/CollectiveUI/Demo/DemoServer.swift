@@ -476,7 +476,7 @@ final class DemoServer: @unchecked Sendable {
             appendRow(conversationId, MessageRow(id: messageId, parentId: parentId, message: reducer.message))
             return .stream(DemoServer.events(chunks))
         }
-        if let scenario = DemoMode.value(after: "--demo-stream-scenario"), ["long", "delayed"].contains(scenario) {
+        if let scenario = DemoMode.value(after: "--demo-stream-scenario"), ["long", "delayed", "await-stop"].contains(scenario) {
             return regressionStream(conversationId: conversationId, parentId: parentId, messageId: messageId, scenario: scenario)
         }
         let answer = DemoAnswer.answer(for: question)
@@ -518,8 +518,17 @@ final class DemoServer: @unchecked Sendable {
         let reducer = UIMessageStreamReducer(messageId: messageId)
         regressionStreams[conversationId] = reducer
         appendRow(conversationId, MessageRow(id: messageId, parentId: parentId, message: reducer.message))
+        func event(_ chunk: JSONValue, after delay: TimeInterval) -> DemoStreamEvent {
+            DemoStreamEvent(delay: delay, payload: "data: " + chunk.compactString() + "\n\n",
+                record: DemoStreamRecord(conversationId: conversationId, messageId: messageId, chunk: chunk))
+        }
+        let start: JSONValue = .object(["type": "start", "messageId": .string(messageId)])
+        if scenario == "await-stop" {
+            // Admit the reply and leave its connection open until the client stops it.
+            return .stream([event(start, after: 0)], finishAfterEvents: false)
+        }
         var chunks: [(JSONValue, TimeInterval)] = [
-            (.object(["type": "start", "messageId": .string(messageId)]), 0.05),
+            (start, 0.05),
             (.object(["type": "text-start", "id": "qa-text"]), scenario == "delayed" ? 6 : 0.05),
         ]
         let lines = scenario == "long"
@@ -532,10 +541,7 @@ final class DemoServer: @unchecked Sendable {
         }
         chunks.append((.object(["type": "text-end", "id": "qa-text"]), 0.05))
         chunks.append((.object(["type": "finish", "finishReason": "stop"]), 0.05))
-        var events = chunks.map { chunk, delay in
-            DemoStreamEvent(delay: delay, payload: "data: " + chunk.compactString() + "\n\n",
-                record: DemoStreamRecord(conversationId: conversationId, messageId: messageId, chunk: chunk))
-        }
+        var events = chunks.map { chunk, delay in event(chunk, after: delay) }
         events.append(DemoStreamEvent(delay: 0.05, payload: "data: [DONE]\n\n"))
         return .stream(events)
     }

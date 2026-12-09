@@ -161,7 +161,7 @@ final class CollectiveUIRegression: XCTestCase {
     }
 
     func testCommandReturnSendsAndImmediateStopPersists() {
-        launch(scenario: "delayed")
+        launch(scenario: "await-stop")
         enterDraft("Offline native cancellation check")
         composer.typeKey(.return, modifierFlags: .command)
         let stop = app.buttons["chat.stop"]
@@ -175,7 +175,7 @@ final class CollectiveUIRegression: XCTestCase {
     }
 
     func testEnterSendsOnceAndShiftEnterKeepsNewlineAndNextDraft() throws {
-        launch(scenario: "delayed")
+        launch(scenario: "await-stop")
         composer.click()
         composer.typeText("Keyboard send first line")
         composer.typeKey(.return, modifierFlags: .shift)
@@ -208,7 +208,7 @@ final class CollectiveUIRegression: XCTestCase {
     }
 
     func testEnterAfterNavigationSendsOnlyTheCurrentChat() throws {
-        launch(scenario: "delayed")
+        launch(scenario: "await-stop")
         let retainedDraft = "Research draft must stay local"
         let submittedDraft = "Send only the selected image chat"
         enterDraft(retainedDraft)
@@ -230,7 +230,7 @@ final class CollectiveUIRegression: XCTestCase {
     }
 
     func testVisibleSendButtonAndMultilineEditorKeepDraftWhileStopping() {
-        launch(scenario: "delayed")
+        launch(scenario: "await-stop")
         let originalHeight = composer.frame.height
         composer.click()
         composer.typeText("First line")
