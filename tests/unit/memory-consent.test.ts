@@ -241,6 +241,42 @@ describe("memory consent with migrated synthetic persistence", () => {
     expect(await db.select().from(schema.memories)).toMatchObject([{ content: followup }]);
   });
 
+  it.each([false, true])("catches up all 25 unseen turns in bounded windows after a retry (identical timestamps: %s)", async tied => {
+    await allowAutomaticExtraction();
+    const start = Date.now() - 100_000;
+    const timestamp = (i: number) => new Date(start + (tied ? 0 : i * 1000));
+    const previous = new Date(start - 1);
+    for (let i = 0; i < 25; i++) {
+      const text = `[memory-turn-${i}]`;
+      await db.insert(schema.messages).values([
+        { id: `user-${i}`, conversationId: "chat", parentId: i ? `assistant-${i - 1}` : "reply",
+          role: "user", createdAt: timestamp(i), parts: [{ type: "text", text }] },
+        { id: `assistant-${i}`, conversationId: "chat", parentId: `user-${i}`, role: "assistant",
+          createdAt: timestamp(i), parts: [{ type: "text", text: "Acknowledged." }] },
+      ]);
+    }
+    await db.update(schema.conversations).set({ currentLeafId: "assistant-24", memoryProcessedAt: previous });
+    let calls = 0;
+    const batches: string[][] = [];
+    fixture.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
+      if (++calls === 2) throw new Error("Transient model failure");
+      expect(prompt.split("\n\n").length).toBeLessThanOrEqual(20);
+      const turns = [...prompt.matchAll(/\[memory-turn-\d+\]/g)].map(match => match[0]);
+      batches.push(turns);
+      return { output: { memories: [{ content: turns[turns.length - 1], shared: false }] } };
+    });
+
+    await expect(extractMemoriesFromConversation("chat")).rejects.toThrow("Transient model failure");
+    const [interrupted] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, "chat"));
+    expect(interrupted.memoryProcessedAt).toEqual(tied ? previous : timestamp(9));
+    expect(await db.select().from(schema.memories)).toHaveLength(tied ? 0 : 1);
+    await extractMemoriesFromConversation("chat");
+    for (let i = 0; i < 25; i++) expect(batches.flat()).toContain(`[memory-turn-${i}]`);
+    expect(await db.select().from(schema.memories)).toHaveLength(3);
+    expect(await extractMemoriesFromConversation("chat")).toBe(0);
+    expect(calls).toBe(tied ? 5 : 4);
+  });
+
   it("keeps foreground Ask me first and an explicitly approved remember call working", async () => {
     const [bot] = await db.select().from(schema.bots).where(eq(schema.bots.id, "bot"));
     const [app] = await db.select().from(schema.aiApps);
