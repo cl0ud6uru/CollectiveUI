@@ -143,7 +143,7 @@ export class HermesMapper {
     if (!this.state.denied.includes(toolCallId)) this.state.denied.push(toolCallId);
   }
 
-  onEvent(e: HermesEvent): Step {
+  onEvent(e: HermesEvent, fromStatus = false): Step {
     const parts: LanguageModelV4StreamPart[] = e.event === "approval.request" ? [] : this.flushHeld();
     switch (e.event) {
       case "message.delta":
@@ -238,7 +238,15 @@ export class HermesMapper {
       case "run.completed": {
         const output = str(e.output);
         // Nothing streamed (e.g. the turn ran in a Hermes desktop's live Bot Chat): show the final answer.
-        if (!this.sawText && output) this.text(parts, output);
+        if (fromStatus && output) {
+          // The last delta can be just a prefix when event replay fails. An unrelated
+          // earlier interim message belongs in its own part before the recovered answer.
+          if (output.startsWith(this.streamedText)) this.text(parts, output.slice(this.streamedText.length));
+          else {
+            this.endText(parts);
+            this.text(parts, output);
+          }
+        } else if (!this.sawText && output) this.text(parts, output);
         this.endText(parts);
         return { parts, outcome: { kind: "completed", usage: usageFrom(e.usage), output, runtime: (e.runtime ?? {}) as { provider?: string; model?: string } } };
       }

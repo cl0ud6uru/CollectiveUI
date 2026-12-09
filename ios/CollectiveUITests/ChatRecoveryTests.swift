@@ -294,6 +294,55 @@ final class ChatRecoveryTests: XCTestCase {
         XCTAssertEqual(fixture.postCount, 1)
     }
 
+    func testUnconfirmedGroupSendRetriesItsOriginalIdentityAfterReopening() async throws {
+        fixture.group = true
+        fixture.omitPendingMessage = true
+        let model = ChatModel(app: app, conversationId: "chat-a", newChatTarget: nil)
+        await model.activate()
+        model.composerText = "First group message"
+        model.send()
+        await waitUntil { !model.isStreaming && model.canRetryOriginalMessage }
+        let original = try XCTUnwrap(fixture.bodies.first)
+        model.composerText = "Separate draft"
+        model.deactivate()
+        let reopened = ChatModel(app: app, conversationId: "chat-a", newChatTarget: nil)
+        await reopened.activate()
+        XCTAssertTrue(reopened.isGroup)
+        XCTAssertFalse(reopened.canSend)
+        XCTAssertTrue(reopened.canRetryOriginalMessage)
+        fixture.omitPendingMessage = false
+        reopened.retryOriginalMessage()
+        await waitUntil { !reopened.isStreaming && !reopened.needsMessageStatusCheck }
+        XCTAssertEqual(fixture.bodies, [original, original])
+        XCTAssertEqual(reopened.messages.filter { $0.role == .user }.count, 1)
+        XCTAssertEqual(reopened.composerText, "Separate draft")
+        XCTAssertTrue(reopened.canSend)
+        reopened.deactivate()
+    }
+
+    func testOversizedImportKeepsItsErrorOnTheOriginalDraft() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(Multipart.maximumFileBytes) + 1)
+        try handle.close()
+        let model = chat()
+        model.composerText = "Keep my draft"
+        model.importFile(at: url)
+        XCTAssertTrue(model.isUploading)
+        let reopened = chat()
+        let other = ChatModel(app: app, conversationId: "another-chat", newChatTarget: nil)
+        await waitUntil { !reopened.isUploading }
+        XCTAssertEqual(reopened.attachments.count, 1)
+        XCTAssertEqual(reopened.attachments.first?.errorText, AttachmentSizeError.tooLarge.localizedDescription)
+        XCTAssertTrue(other.attachments.isEmpty)
+        XCTAssertEqual(reopened.composerText, "Keep my draft")
+        XCTAssertFalse(reopened.canSend)
+        reopened.removeAttachment(id: try XCTUnwrap(reopened.attachments.first?.id))
+        XCTAssertTrue(reopened.canSend)
+    }
+
     func testGroupStopStillClosesRequestWithZeroRunCounts() async {
         fixture.group = true
         fixture.holdStream = true

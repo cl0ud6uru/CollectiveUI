@@ -106,6 +106,7 @@ export default async function BotProfilePage(props: PageProps<"/bots/[id]">) {
       </div> : <BotPanels
         botId={bot.id}
         canEdit={canEdit && !docker}
+        ownsBot={bot.ownerId === p.user.id}
         native={docker}
         serviceMode={bot.executionMode === "service"}
         learned={learned ?? []}
@@ -120,7 +121,7 @@ export default async function BotProfilePage(props: PageProps<"/bots/[id]">) {
           expectedOutput: s.expectedOutput,
           boundaries: s.boundaries,
           version: s.version,
-          mine: s.ownerId === p.user.id,
+          canEdit: s.botId === null ? s.ownerId === p.user.id : canEdit && !docker,
         }))}
         routines={myRoutines.map((r) => ({
           id: r.id,

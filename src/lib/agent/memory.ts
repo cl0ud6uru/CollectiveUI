@@ -85,6 +85,9 @@ export async function extractMemoriesFromConversation(conversationId: string) {
   let usage: UsageScope | undefined;
   try {
     return await withNonTeamLearning(conversationId, 0, async q => {
+      // Only extraction jobs take this lock. A retry sees the previous job's committed checkpoint,
+      // while conversation turns remain free to arrive during model and embedding calls.
+      await q.execute(sql`select pg_advisory_xact_lock(hashtextextended('memory-extraction:' || ${conversationId}, 0))`);
       const abortSignal = AbortSignal.timeout(60000);
       const [conv] = await q.select().from(conversations).where(eq(conversations.id, conversationId));
       if (!conv || !(await memoryEnabled(conv.userId, q))) return 0;
@@ -93,10 +96,10 @@ export async function extractMemoriesFromConversation(conversationId: string) {
         (await getSetting("tools", q)).learningRequireApproval !== true &&
         !hasUnapprovedMemoryWrite(await loadMessageRows(conversationId, q));
       if (hasUnapprovedMemoryWrite(rows) || !(await mayExtract())) return 0;
-      const path = pathTo(rows, conv.currentLeafId);
+      const transcriptRows = pathTo(rows, conv.currentLeafId).slice(-20);
       const since = conv.memoryProcessedAt?.getTime() ?? 0;
-      const fresh = path.filter((m) => m.createdAt.getTime() > since);
-      if (!fresh.some((m) => m.role === "user")) return 0;
+      const newestUserTime = Math.max(...transcriptRows.filter(m => m.role === "user").map(m => m.createdAt.getTime()));
+      if (newestUserTime <= since) return 0;
 
       let convApp: AiApp | undefined;
       if (conv.appId) [convApp] = await q.select().from(aiApps).where(eq(aiApps.id, conv.appId));
@@ -104,8 +107,7 @@ export async function extractMemoriesFromConversation(conversationId: string) {
       if (!app) return 0;
 
       const existing = await selectMemories({ userId: conv.userId, botId: conv.botId, limit: 50 }, q);
-      const transcript = path
-        .slice(-20)
+      const transcript = transcriptRows
         .map((m) => `${m.role.toUpperCase()}: ${partsToText(m.parts).slice(0, 2000)}`)
         .join("\n\n");
 
@@ -141,7 +143,8 @@ export async function extractMemoriesFromConversation(conversationId: string) {
         if (!id) break;
         added++;
       }
-      await q.update(conversations).set({ memoryProcessedAt: new Date() }).where(eq(conversations.id, conversationId));
+      // The checkpoint counts user turns present in the prompt, even when a newer turn has already arrived.
+      await q.update(conversations).set({ memoryProcessedAt: new Date(newestUserTime) }).where(eq(conversations.id, conversationId));
       return added;
     });
   } catch (err) {

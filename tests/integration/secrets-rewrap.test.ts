@@ -27,7 +27,7 @@ run("rewrapAllSecrets (integration)", () => {
     const { aiApps, mcpServers, users } = await import("@/db/schema");
     if (ids.app) await db.delete(aiApps).where(eq(aiApps.id, ids.app));
     if (ids.mcp) await db.delete(mcpServers).where(eq(mcpServers.id, ids.mcp));
-    await db.delete(users).where(inArray(users.id, [ids.user])); // cascades to bots and routines
+    await db.delete(users).where(inArray(users.id, [ids.user, `${ids.user}-factor`, `${ids.user}-enrolling`])); // cascades to bots and routines
     await pool.end();
     vi.unstubAllEnvs();
   });
@@ -73,5 +73,33 @@ run("rewrapAllSecrets (integration)", () => {
     await rewrapAllSecrets();
     const [again] = await db.select().from(aiApps).where(eq(aiApps.id, ids.app));
     expect(again.apiKeyEnc).toBe(app.apiKeyEnc);
+  });
+
+  it("preserves an enrolled authenticator and pending enrollment after retiring the old worker key", async () => {
+    const { db } = await import("@/db");
+    const { authFlows, localSecurity, users } = await import("@/db/schema");
+    const { createTotp, openTotp, checkTotp } = await import("@/lib/auth/factors");
+    const { generate } = await import("otplib");
+    const { rewrapAllSecrets } = await import("@/lib/secrets-rewrap");
+    const userId = `${ids.user}-factor`, enrollingId = `${ids.user}-enrolling`;
+    vi.stubEnv("ENCRYPTION_KEYS", `previous:${randomBytes(32).toString("base64")}`);
+    vi.stubEnv("ENCRYPTION_PRIMARY_KID", "previous");
+    const active = createTotp(userId, "enrolled"), pending = createTotp(enrollingId, "enrolling");
+    await db.insert(users).values([userId, enrollingId].map(id => ({
+      id, upn: id, name: "MFA fixture", identityRealm: "local" as const, authSource: "local" as const,
+    })));
+    await db.insert(localSecurity).values({ userId, userHandle: userId, totpLastStep: 1, totpSecretEnc: active.totpEnc });
+    await db.insert(authFlows).values({ hash: enrollingId, bindingHash: "fixture-browser", purpose: "totp-enroll", userId: enrollingId,
+      sessionVersion: 0, data: { totpEnc: pending.totpEnc }, expiresAt: new Date(Date.now() + 60_000) });
+
+    vi.stubEnv("ENCRYPTION_PRIMARY_KID", "k0");
+    expect(await rewrapAllSecrets()).toBeGreaterThanOrEqual(2);
+    vi.stubEnv("ENCRYPTION_KEYS", "");
+    const [enrolled] = await db.select().from(localSecurity).where(eq(localSecurity.userId, userId));
+    const [flow] = await db.select().from(authFlows).where(eq(authFlows.hash, enrollingId));
+    expect(enrolled.totpLastStep).toBe(1);
+    expect(openTotp(flow.data.totpEnc, enrollingId)).toBe(pending.secret);
+    const code = await generate({ secret: active.secret });
+    expect(await checkTotp(enrolled.totpSecretEnc!, userId, code, enrolled.totpLastStep!)).toBeGreaterThan(1);
   });
 });

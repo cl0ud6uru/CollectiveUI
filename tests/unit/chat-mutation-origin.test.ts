@@ -122,3 +122,55 @@ it("rejects the two-step sibling-origin yolo/prompt attack without changing cont
   expect(responses.map(response => response.status)).toEqual([403, 403]);
   untouched();
 });
+
+it("returns the saved approval state when an authorized continuation was refused", async () => {
+  const messageId = "messageOrigin123";
+  const expired = { messageId, parts: [{ type: "tool-write", state: "output-denied", toolCallId: "call",
+    approval: { id: "approve", approved: false } }] };
+  const limit = vi.fn(async () => [expired]);
+  const predicate = vi.fn<(condition: import("drizzle-orm").SQL) => { limit: typeof limit }>().mockReturnValue({ limit });
+  f.select.mockReturnValueOnce({ from: () => ({ where: async () => [conv] }) })
+    .mockReturnValueOnce({ from: () => ({ where: predicate }) });
+  f.continue.mockRejectedValueOnce(new HttpError(409, "Expired"));
+  const response = await chat(new Request(portal + "/api/chat", { method: "POST",
+    headers: { origin: portal, "content-type": "application/json" },
+    body: JSON.stringify({ conversationId, message: { id: messageId, role: "assistant", parts: [] } }),
+  }));
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({ error: "Expired", approvalState: expired });
+  const { PgDialect } = await import("drizzle-orm/pg-core");
+  expect(new PgDialect().sqlToQuery(predicate.mock.calls[0][0]).params).toEqual([messageId, conversationId, "assistant"]);
+});
+
+it("does not return approval contents if target authorization fails", async () => {
+  f.target.mockRejectedValueOnce(new HttpError(404, "Not found"));
+  const response = await chat(new Request(portal + "/api/chat", { method: "POST",
+    headers: { origin: portal, "content-type": "application/json" },
+    body: JSON.stringify({ conversationId, message: { id: "messageOrigin123", role: "assistant", parts: [] } }),
+  }));
+  expect(response.status).toBe(404);
+  expect(await response.json()).toEqual({ error: "Not found" });
+  expect(f.select).toHaveBeenCalledTimes(1);
+});
+
+it("selects the regenerated group prompt before its reply can complete", async () => {
+  const { loadGroupMembers, runGroupTurn } = await import("@/lib/agent/group");
+  const { pathTo, setCurrentLeaf } = await import("@/lib/chat/store");
+  const group = { ...conv, isGroup: true, currentLeafId: "previousAnswer" };
+  f.select.mockReturnValueOnce({ from: () => ({ where: async () => [group] }) });
+  const parent = { id: "sourceQuestion", role: "user", parts: [] };
+  f.rows.mockResolvedValueOnce([parent]);
+  vi.mocked(loadGroupMembers).mockResolvedValueOnce([{ bot: {}, app: {} }] as never);
+  vi.mocked(pathTo).mockReturnValueOnce([parent] as never);
+  vi.mocked(runGroupTurn).mockImplementationOnce(async () => {
+    expect(setCurrentLeaf).toHaveBeenCalledWith(conversationId, parent.id);
+    return new ReadableStream({ start(controller) { controller.close(); } });
+  });
+  const response = await chat(new Request(portal + "/api/chat", { method: "POST",
+    headers: { origin: portal, "content-type": "application/json" },
+    body: JSON.stringify({ conversationId, regenerate: true, parentId: parent.id }),
+  }));
+  expect(response.status).toBe(200);
+  expect(runGroupTurn).toHaveBeenCalledOnce();
+  await response.text();
+});

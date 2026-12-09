@@ -30,6 +30,7 @@ COLLECTIVEUI_WORKER_IMAGE=${workerImage}
     };
     assert.equal(config().services['mcp-app-sandbox'], undefined, `${file}: widgets must be opt-in`);
     const enabled = config('mcp-apps'), sandbox = enabled.services['mcp-app-sandbox'];
+    assert.equal(enabled.services.web.depends_on.worker.condition, 'service_healthy');
     assert.deepEqual(sandbox.environment, { MCP_APPS_HOST_ORIGIN: 'https://portal.example.invalid', MCP_APPS_SANDBOX_HOST: '0.0.0.0', MCP_APPS_SANDBOX_PORT: '3102' });
     assert.equal(enabled.services.web.environment.MCP_APPS_SANDBOX_URL, url);
     assert.equal(enabled.services.worker.environment.MCP_APPS_SANDBOX_URL, url);

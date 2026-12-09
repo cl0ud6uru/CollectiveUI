@@ -1,9 +1,9 @@
 import { createHash,randomUUID } from 'node:crypto';
-import { and,eq,sql } from 'drizzle-orm';
+import { and,eq,inArray,ne,or,sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db,type DbOrTx } from '@/db';
 import { officialPlanConnections,officialPlanAuthOperations,officialPlanAuthAttempts,officialPlanTransfers } from '@/db/schema';
-import { encrypt,decrypt } from '@/lib/crypto';
+import { encrypt,decrypt,needsRewrap,rewrap } from '@/lib/crypto';
 import { loadPrincipal,type Principal } from '@/lib/auth/groups';
 import { HttpError } from '@/lib/authz';
 import { validateNativeModelRequest } from './native-request';
@@ -19,6 +19,48 @@ const identitySchema=z.object({clientId:bounded,hostId:bounded,subject:bounded})
 const tokenSchema=z.object({version:z.literal(1),access:z.string().min(1).max(16000),refresh:z.string().min(1).max(16000).optional(),accessHash:z.string().regex(/^[a-f0-9]{64}$/),idToken:z.string().min(1).max(16000).optional(),earliestRefreshHint:z.union([z.string().max(256),z.number().finite(),z.null()]).optional()}).strict();
 const hash=(value:unknown)=>createHash('sha256').update(canonicalTeamToolInput(value)).digest('hex');
 export const officialPlanTokenAad=(row:Pick<OfficialPlanConnection,'id'|'userId'|'clientId'|'hostId'|'subject'> & {provenance?:OfficialPlanProvenance|null})=>`official_plan_connections.token_bundle_enc|${JSON.stringify([row.id,row.userId,row.clientId,row.hostId,row.subject])}${row.provenance?`|${hash(row.provenance)}`:''}`;
+
+/** Keep OAuth receipts bound to their original credential revision during worker key rotation. */
+export async function rewrapOfficialPlanSecrets() {
+  let changed = 0;
+  let deferredConnections = 0;
+  // Revocation replaces the actual token with a sentinel. Its revision identifies the remote logout receipt.
+  const connections = await db.select().from(officialPlanConnections).where(ne(officialPlanConnections.status, "revoked"));
+  for (const connection of connections) {
+    if (!needsRewrap(connection.tokenBundleEnc)) continue;
+    await db.transaction(async tx => {
+      // Official OAuth claims and protected imports take this same user lock before selecting the account.
+      await tx.execute(sql`select id from users where id = ${connection.userId} for update`);
+      const [row] = await tx.select().from(officialPlanConnections).where(eq(officialPlanConnections.id, connection.id)).for("update");
+      if (!row || row.status === "revoked") return;
+      const next = rewrap(row.tokenBundleEnc, officialPlanTokenAad(row));
+      if (!next) return;
+      const [operation] = await tx.select({ id: officialPlanAuthOperations.id }).from(officialPlanAuthOperations).where(and(
+        eq(officialPlanAuthOperations.connectionId, row.id), eq(officialPlanAuthOperations.credentialRevision, row.revision))).limit(1);
+      const [attempt] = await tx.select({ id: officialPlanAuthAttempts.id }).from(officialPlanAuthAttempts).where(and(
+        eq(officialPlanAuthAttempts.expectedConnectionId, row.id), eq(officialPlanAuthAttempts.expectedRevision, row.revision),
+        or(inArray(officialPlanAuthAttempts.state, ["exchanging", "needs_attention"]),
+          and(eq(officialPlanAuthAttempts.state, "pending"), sql`${officialPlanAuthAttempts.expiresAt} > now()`)))).limit(1);
+      const [transfer] = await tx.select({ id: officialPlanTransfers.id }).from(officialPlanTransfers).where(and(
+        eq(officialPlanTransfers.expectedConnectionId, row.id), eq(officialPlanTransfers.expectedRevision, row.revision),
+        or(inArray(officialPlanTransfers.state, ["importing", "needs_attention"]),
+          and(eq(officialPlanTransfers.state, "pending"), sql`${officialPlanTransfers.expiresAt} > now()`)))).limit(1);
+      if (operation || attempt || transfer) {
+        deferredConnections++;
+        return;
+      }
+      const revision = row.revision + 1;
+      await tx.update(officialPlanConnections).set({ tokenBundleEnc: next, revision, catalogRevision: revision })
+        .where(eq(officialPlanConnections.id, row.id));
+      changed++;
+    });
+  }
+  // These one-shot PKCE proofs are immutable, expire in ten minutes, and are opened only in pending state.
+  const pending = await db.select({ secret: officialPlanAuthAttempts.payloadEnc }).from(officialPlanAuthAttempts).where(and(
+    eq(officialPlanAuthAttempts.state, "pending"), sql`${officialPlanAuthAttempts.expiresAt} > now()`));
+  const pendingAttempts = pending.filter(row => needsRewrap(row.secret)).length;
+  return { changed, deferred: { official_plan_connections: deferredConnections, official_plan_auth_attempts: pendingAttempts } };
+}
 
 /** This boundary must be supplied by the verified server authorization-code exchange, never a browser claim decoder. */
 export type VerifiedOfficialAccessClaims={issuer:'https://auth.openai.com';audience:typeof OFFICIAL_PLAN_ORIGIN;subject:string;clientId:string;scopes:string[];issuedAt:number;notBefore:number;expiresAt:number};

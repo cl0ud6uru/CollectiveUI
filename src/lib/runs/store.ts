@@ -8,6 +8,7 @@ import type { UIMessageChunk } from "ai";
 import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { db, type Tx } from "@/db";
 import { agentRuns, bots, conversations, delegatedTasks, hermesRunContexts, messages, routineRuns, type AiApp, type Bot, type Conversation } from "@/db/schema";
+import { logToolCalls } from "@/lib/agent/persist";
 import { applyApprovalDecisions } from "@/lib/agent/approval-merge";
 import type { Principal } from "@/lib/auth/groups";
 import { getAccessibleModel, HttpError } from "@/lib/authz";
@@ -15,7 +16,7 @@ import { insertMessage, rowToUIMessage, setCurrentLeaf, updateMessageParts, upda
 import { newId } from "@/lib/ids";
 import { enqueueRun } from "@/lib/jobs";
 import { afterRunTransition } from "./hooks";
-import { assertNativeContinuationBudget } from "./native-budget";
+import { NATIVE_BUDGET_EXHAUSTED, nativeContinuationExhausted } from "./native-budget";
 import { lockUserRuns } from "./lock";
 import { recordBotSendTx } from "@/lib/bots/recent-use";
 import { snapshotHermesSettings } from "./hermes-context";
@@ -194,7 +195,7 @@ export async function continueRun(i: { principal: Principal; conversation: Conve
   const conv = i.conversation;
   if (conv.source === "delegation") throw new HttpError(409, "Delegated tasks cannot resume or answer approvals.");
   if (!conv.botId && conv.appId) await getAccessibleModel(i.principal, conv.appId);
-  const run = await db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     if (conv.botId) await tx.select({ id: bots.id }).from(bots).where(eq(bots.id, conv.botId)).for('share');
     await lockUserRuns(tx, userId);
     if (await teamUsesNativeLearning(conv.id, tx)) throw new HttpError(409, 'This Team turn cannot resume a paused native segment. Use its current tool approval or start a fresh turn after Stop.');
@@ -232,7 +233,8 @@ export async function continueRun(i: { principal: Principal; conversation: Conve
     if (isActive(run.status)) throw new RunBusyError("This reply is still running.");
     if (run.status !== "waiting") throw new HttpError(409, "This reply has finished; there's nothing to answer.");
     if (run.cancelRequestedAt) throw new HttpError(409, "This reply is being cancelled; its approval cannot be answered.");
-    assertNativeContinuationBudget(run.resumeState as ResumeState | null);
+    const expired = await expireNativeApprovalTx(tx, run);
+    if (expired) return { expired };
     await assertUnderCap(tx, userId, run.id);
 
     // Decided under the message's row lock: each approval is used once (a second tab finds it answered).
@@ -253,10 +255,14 @@ export async function continueRun(i: { principal: Principal; conversation: Conve
         .set({ status: "running" })
         .where(and(eq(routineRuns.id, requeued.routineRunId), eq(routineRuns.status, "awaiting_approval")));
     }
-    return requeued;
+    return { run: requeued };
   });
-  await enqueueOrFail(run);
-  return run;
+  if (result.expired) {
+    await afterNativeApprovalExpired(result.expired);
+    throw new HttpError(409, NATIVE_BUDGET_EXHAUSTED);
+  }
+  await enqueueOrFail(result.run);
+  return result.run;
 }
 
 /** Stop: queued runs → cancelled at once (closing parts saved, hooks); running → cancel requested + signal. Waiting runs are untouched. */
@@ -314,6 +320,48 @@ export async function stopRunFor(principal: Principal, conversationId: string, m
   }
 }
 
+/** The caller holds the run row lock. The stored message and closing stream events settle together. */
+async function finishUnstartedRunTx(tx: Tx, cur: AgentRun, to: { status: "cancelled" | "failed"; error?: string; deniedReason?: string }) {
+  const [row] = await tx
+    .select()
+    .from(messages)
+    .where(and(eq(messages.id, cur.messageId), eq(messages.conversationId, cur.conversationId)))
+    .for("update");
+  let message: PortalUIMessage | null = null;
+  const closing: UIMessageChunk[] = [];
+  if (row) {
+    const closed = closeOpenParts(rowToUIMessage(row), to.status, to.status === "failed" ? { endNote: to.error, deniedReason: to.deniedReason } : {});
+    if (closed.changed) await updateMessageParts(cur.conversationId, closed.message, {}, tx);
+    message = closed.message;
+    closing.push(...closed.chunks);
+  }
+  if (to.status === "failed" && to.error) closing.push({ type: "error", errorText: to.error });
+  const finished = await finalizeRunTx(tx, cur.id, { status: [cur.status] }, { status: to.status, error: to.error ?? null, closing });
+  // Can't happen under the row lock; roll the message back rather than save it for a run that isn't ending.
+  if (!finished) throw new Error(`run ${cur.id} changed while locked`);
+  // A worker still holding this run's Hermes stream (from its pause) closes it.
+  if ((cur.resumeState as ResumeState | null)?.hermes) await notifyRun(tx, { r: cur.id, k: "c" });
+  return { run: finished, message, before: cur };
+}
+
+/** No decision or tool execution is accepted once a native approval can no longer resume. */
+export async function expireNativeApprovalTx(tx: Tx, run: AgentRun) {
+  if (run.status !== "waiting" || !nativeContinuationExhausted(run.resumeState as ResumeState | null)) return null;
+  const expired = await finishUnstartedRunTx(tx, run, { status: "failed", error: NATIVE_BUDGET_EXHAUSTED, deniedReason: NATIVE_BUDGET_EXHAUSTED });
+  if (expired.message) {
+    await logToolCalls({ runId: run.id, conversationId: run.conversationId, userId: run.userId, botId: run.botId }, expired.message, tx);
+  }
+  return expired;
+}
+
+export async function afterNativeApprovalExpired(done: NonNullable<Awaited<ReturnType<typeof expireNativeApprovalTx>>>) {
+  const { run, message } = done;
+  // The sweeper also reconciles routine Inbox receipts and delegated parents after a lost hook.
+  await afterRunTransition(run, run.status, message, NATIVE_BUDGET_EXHAUSTED).catch(error =>
+    console.error(`[runs] approval expiry hook failed for ${run.id}`, error),
+  );
+}
+
 /**
  * Ends a run that is still queued (stop, or the tail's queue timeout): finalizeRunTx from queued, closeOpenParts on
  * the stored message (a queued continuation holds answered approvals that never ran), save it, then hooks.
@@ -341,26 +389,7 @@ export async function abortQueuedRun(
         opts.waitingApproval ? and(eq(agentRuns.executionMode, "async_delegate"), eq(agentRuns.status, "waiting")) : undefined), ...unclaimed))
       .for("update");
     if (!cur) return null;
-    const [row] = await tx
-      .select()
-      .from(messages)
-      .where(and(eq(messages.id, cur.messageId), eq(messages.conversationId, cur.conversationId)))
-      .for("update");
-    let message: PortalUIMessage | null = null;
-    const closing: UIMessageChunk[] = [];
-    if (row) {
-      const closed = closeOpenParts(rowToUIMessage(row), to.status, to.status === "failed" ? { endNote: to.error } : {});
-      if (closed.changed) await updateMessageParts(cur.conversationId, closed.message, {}, tx);
-      message = closed.message;
-      closing.push(...closed.chunks);
-    }
-    if (to.status === "failed" && to.error) closing.push({ type: "error", errorText: to.error });
-    const finished = await finalizeRunTx(tx, runId, { status: [cur.status] }, { status: to.status, error: to.error ?? null, closing });
-    // Can't happen under the row lock; roll the message back rather than save it for a run that isn't ending.
-    if (!finished) throw new Error(`run ${runId} left the queue while locked`);
-    // A worker still holding this run's Hermes stream (from its pause) closes it.
-    if ((cur.resumeState as ResumeState | null)?.hermes) await notifyRun(tx, { r: runId, k: "c" });
-    return { run: finished, message, before: cur };
+    return finishUnstartedRunTx(tx, cur, to);
   });
   if (!done) return null;
   // A queued continuation's Hermes run is still waiting for the answer that won't be delivered now.

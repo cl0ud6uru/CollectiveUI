@@ -13,7 +13,7 @@ type Initial = {
   disabledTools: string[];
   enforcedApproval: string[];
   fetchAllowlist: string[];
-  webSearch: { provider: "none" | "searxng" | "brave" | "bing"; url?: string; hasKey: boolean };
+  webSearch: { provider: "none" | "searxng" | "brave"; url?: string; hasKey: boolean };
   nativeSearch?: NativeSearchSettings;
   maxStepsCap: number;
   botCreation: "everyone" | "groups" | "admins";
@@ -27,11 +27,13 @@ type Initial = {
 
 export function ToolSettingsForm({
   initial,
+  retiredBing,
   tools,
   utilityApps,
   embeddingApps,
 }: {
   initial: Initial;
+  retiredBing?: boolean;
   tools: { key: string; label: string }[];
   /** Apps that may be used for background work (company credentials only). */
   utilityApps: { id: string; name: string }[];
@@ -95,12 +97,12 @@ export function ToolSettingsForm({
 
       <Card className="space-y-4">
         <h2 className="font-medium">Web search</h2>
+        {retiredBing && <p className="text-sm text-muted">Microsoft retired the configured Bing Search API. Select Brave Search or SearXNG to restore web search.</p>}
         <Field label="Provider">
           <Select aria-label="Web search provider" value={s.webSearch.provider} onChange={(e) => setS({ ...s, webSearch: { ...s.webSearch, provider: e.target.value as Initial["webSearch"]["provider"] } })}>
             <option value="none">Disabled</option>
             <option value="searxng">SearXNG (self-hosted)</option>
             <option value="brave">Brave Search API</option>
-            <option value="bing">Bing Web Search API</option>
           </Select>
         </Field>
         {s.webSearch.provider === "searxng" && (
@@ -108,7 +110,7 @@ export function ToolSettingsForm({
             <Input value={s.webSearch.url ?? ""} onChange={(e) => setS({ ...s, webSearch: { ...s.webSearch, url: e.target.value } })} placeholder="http://searxng:8080" />
           </Field>
         )}
-        {(s.webSearch.provider === "brave" || s.webSearch.provider === "bing") && (
+        {s.webSearch.provider === "brave" && (
           <Field label="API key" hint={s.webSearch.hasKey ? "A key is stored; leave blank to keep it." : undefined}>
             <Input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="off" />
           </Field>

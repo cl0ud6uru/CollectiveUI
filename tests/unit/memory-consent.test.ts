@@ -218,6 +218,29 @@ describe("memory consent with migrated synthetic persistence", () => {
     expect(await selectMemories({ userId: "owner", botId: "other-bot" })).toEqual([]);
   });
 
+  it("processes a user turn that arrives while the previous transcript is being extracted", async () => {
+    await allowAutomaticExtraction();
+    const followup = "Prefers weekly summaries.";
+    fixture.generate.mockImplementationOnce(async ({ prompt }) => {
+      expect(prompt).not.toContain(followup);
+      await fixture.query!.insert(schema.messages).values({
+        id: "followup", conversationId: "chat", parentId: "reply", role: "user",
+        parts: [{ type: "text", text: followup }], createdAt: new Date(Date.now() - 1000),
+      });
+      await fixture.query!.update(schema.conversations).set({ currentLeafId: "followup" }).where(eq(schema.conversations.id, "chat"));
+      return { output: { memories: [] } };
+    }).mockImplementationOnce(async ({ prompt }) => {
+      expect(prompt).toContain(followup);
+      return { output: { memories: [{ content: followup, shared: false }] } };
+    });
+
+    expect(await extractMemoriesFromConversation("chat")).toBe(0);
+    const retries = await Promise.all([extractMemoriesFromConversation("chat"), extractMemoriesFromConversation("chat")]);
+    expect(retries.sort()).toEqual([0, 1]);
+    expect(fixture.generate).toHaveBeenCalledTimes(2);
+    expect(await db.select().from(schema.memories)).toMatchObject([{ content: followup }]);
+  });
+
   it("keeps foreground Ask me first and an explicitly approved remember call working", async () => {
     const [bot] = await db.select().from(schema.bots).where(eq(schema.bots.id, "bot"));
     const [app] = await db.select().from(schema.aiApps);

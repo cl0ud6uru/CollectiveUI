@@ -10,10 +10,10 @@ from pathlib import Path
 import shutil
 import sys
 root, scratch = map(Path, sys.argv[1:])
-sources = ['JSONValue', 'Models', 'MessagePart', 'UIMessageChunk', 'StreamReducer', 'SSEParser',
+sources = ['Multipart', 'JSONValue', 'Models', 'MessagePart', 'UIMessageChunk', 'StreamReducer', 'SSEParser',
            'APIError', 'Markdown', 'IDs', 'MobileAuth', 'PetAppearance', 'LiveActivity', 'ComposerCommands',
            'ChatScrollPolicy', 'SettingsDestination']
-tests = ['Decoding', 'StreamReducer', 'SSEParser', 'MarkdownParser', 'MobileAuth', 'PetAppearance',
+tests = ['Multipart', 'Decoding', 'StreamReducer', 'SSEParser', 'MarkdownParser', 'MobileAuth', 'PetAppearance',
          'LiveActivity', 'ComposerCommands', 'ChatScrollPolicy', 'SettingsDestination']
 src = scratch / 'Sources/CollectiveKit'
 dst = scratch / 'Tests/CollectiveKitTests'

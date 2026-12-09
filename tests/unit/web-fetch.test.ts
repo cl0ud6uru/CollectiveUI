@@ -44,6 +44,18 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it("rejects stored Bing configuration locally before opening a connection or reading its key", async () => {
+  const retired = webTools({ toolSettings: { webSearch: { provider: "bing", apiKeyEnc: "retired-ciphertext" } } } as never);
+  const outbound = vi.spyOn(globalThis, "fetch");
+  try {
+    const execute = retired.web_search.tool.execute!;
+    await expect(Promise.resolve(execute({ query: "forecast" }, { toolCallId: "fixture", messages: [], context: undefined }))).rejects.toThrow("Bing Web Search was retired");
+    expect(outbound).not.toHaveBeenCalled();
+  } finally {
+    outbound.mockRestore();
+  }
+});
+
 describe("web fetch destination binding", () => {
   it("connects only to the validated address even if subsequent DNS would return loopback", async () => {
     vi.mocked(lookup).mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }] as never)

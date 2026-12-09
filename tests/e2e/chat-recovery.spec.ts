@@ -235,3 +235,68 @@ test('first-message rejection preserves newer text and an upload already in flig
     'sample.txt', 'newer.txt', 'Original draft\n\nNewer draft',
   ]);
 });
+
+for (const empty of [false, true]) {
+  test(`retry after a disconnected ${empty ? 'first' : 'saved'} send preserves the request and next draft`, async ({ page }) => {
+    await open(page, empty ? '?empty' : '');
+    await configure(page, { send: 'accept' });
+    if (empty) await page.route('**/api/chat/synthetic-group', route => route.fulfill({ status: 404, json: { error: 'Not found' } }));
+    const posted: unknown[] = [];
+    await page.route('**/api/chat', route => {
+      posted.push(route.request().postDataJSON());
+      return posted.length === 1 ? route.abort('internetdisconnected') : route.continue();
+    });
+    await upload(page, 'kept.txt');
+    await input(page).fill('Original prompt');
+    await input(page).press('Enter');
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible();
+    await input(page).fill('Next draft');
+    await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeDisabled();
+    await retry.click();
+    await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+    expect(posted).toHaveLength(2);
+    expect(posted[1]).toEqual(posted[0]);
+    await expect(input(page)).toHaveValue('Next draft');
+    await expect(input(page)).toBeEnabled();
+  });
+}
+
+test('retry after losing an accepted response loads its saved answer without another POST', async ({ page }) => {
+  await open(page);
+  await configure(page, { send: 'accept' });
+  await page.route('**/api/chat', async route => {
+    await route.fetch();
+    await route.abort('connectionreset');
+  });
+  await input(page).fill('Already admitted');
+  await input(page).press('Enter');
+  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await expect(retry).toBeVisible();
+  await input(page).fill('Unsent follow-up');
+  await retry.click();
+  await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  expect((await state(page)).requests).toHaveLength(1);
+  await expect(input(page)).toHaveValue('Unsent follow-up');
+});
+
+test('an expired native approval shows its saved denial after a rejected continuation', async ({ page }) => {
+  await open(page, '?approval');
+  let attempts = 0;
+  const reason = 'This reply exhausted its deadline or model-step budget. Start a new request to continue.';
+  await page.route('**/api/chat', async route => {
+    const sent = route.request().postDataJSON().message;
+    attempts++;
+    await route.fulfill({ status: 409, json: { error: reason, approvalState: {
+      messageId: sent.id,
+      parts: [...sent.parts.map((part: Record<string, unknown>) => ({ ...part, state: 'output-denied',
+        approval: { id: 'fixture-approval', approved: false, reason } })), { type: 'data-run-error', data: { message: reason } }],
+    } } });
+  });
+  await page.getByRole('button', { name: 'Allow once', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Allow once', exact: true })).toHaveCount(0);
+  await expect(page.locator("p").filter({ hasText: reason }).first()).toBeVisible();
+  await expect(input(page)).toBeEnabled();
+  expect(attempts).toBe(1);
+});

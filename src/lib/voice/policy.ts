@@ -66,7 +66,14 @@ export function compactTranscript(fragments: VoiceFragment[]): VoiceFragment[] {
     if (!speaker.length) return [];
     const text = speaker.map(f => f.text).join("");
     const result: VoiceFragment[] = [];
-    for (let i = 0; i < text.length; i += 10000) result.push({ id: `${speaker[0].id}:${String(i).padStart(8, "0")}`, role, text: text.slice(i, i + 10000), startMs: speaker[0].startMs, endMs: Math.max(...speaker.map(f => f.endMs)) });
+    const endMs = speaker.reduce((end, f) => Math.max(end, f.endMs), 0);
+    for (let start = 0; start < text.length;) {
+      let end = Math.min(start + 10000, text.length);
+      // Separate requests may be committed independently. Never split a Unicode scalar.
+      if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--;
+      result.push({ id: `${role}:${String(start).padStart(12, "0")}`, role, text: text.slice(start, end), startMs: speaker[0].startMs, endMs });
+      start = end;
+    }
     return result;
   });
 }

@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { Readable } from 'node:stream';
 import { Script } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -51,6 +52,23 @@ async function supervisor(mode = '') {
   };
   return { children, signals, exit, kill, spawn, readdir, server, request };
 }
+
+describe('stock Codex token acknowledgements', () => {
+  it.each([
+    { chunks: ['o', 'k'], valid: true },
+    { chunks: ['o'], valid: false },
+    { chunks: ['ok', '!'], valid: false },
+  ])('validates the complete reply across socket reads ($chunks)', async ({ chunks, valid }) => {
+    const source = (await readFile('docker/personal-codex/server.mjs', 'utf8')).split('const argv =')[0].replace(/^import [^\n]*;$/gm, '');
+    const socket = Object.assign(Readable.from(chunks.map(chunk => Buffer.from(chunk))), {
+      end: vi.fn(), setTimeout: vi.fn(),
+    });
+    const reply = new Script(source + "\nexchangeTokenRequest('request')").runInNewContext({ Buffer, connect: () => socket });
+    if (valid) await expect(reply).resolves.toBeUndefined();
+    else await expect(reply).rejects.toThrow();
+    expect(socket.end).toHaveBeenCalledWith('request');
+  });
+});
 
 describe('stock Codex child rotation', () => {
   it('waits for Node exit and close after the process group disappears, then ignores an old exit/error callback', async () => {

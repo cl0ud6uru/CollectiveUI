@@ -3,7 +3,7 @@ import { NativeRunBudgetError } from "@/lib/llm/run-budget-policy";
 import { nativeBudgetApplies } from "@/lib/llm/run-budget-store";
 import { InvalidToolApprovalSignatureError } from "ai";
 import { convertToModelMessages, createUIMessageStream, isStepCount, streamText, toUIMessageStream, type UIMessageChunk } from "ai";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { conversations, type AiApp, type Bot, type Conversation } from "@/db/schema";
 import type { Principal } from "@/lib/auth/groups";
@@ -220,6 +220,7 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
           instructions,
           tools: toolset.tools,
           omittedTurnsBefore: omittedContextTurns,
+          hermesAttachments: app.provider === "hermes",
         });
         omittedContextTurns = bounded.omittedTurns;
         contextNotice = bounded.notice;
@@ -295,8 +296,10 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
                   return fallback;
                 })
               : fallback;
-            await db.update(conversations).set({ title }).where(eq(conversations.id, conversation.id));
-            writer.write({ type: "data-title", data: { title }, transient: true });
+            const [renamed] = await db.update(conversations).set({ title })
+              .where(and(eq(conversations.id, conversation.id), eq(conversations.title, "New chat")))
+              .returning({ id: conversations.id });
+            if (renamed) writer.write({ type: "data-title", data: { title }, transient: true });
           })()
         : Promise.resolve();
 

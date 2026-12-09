@@ -4,6 +4,7 @@ import { HermesTeamChatControls } from "./hermes-team-chat-controls";
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { indexMessageBranches } from "@/lib/chat/branches";
 import { chatSendFetch } from "@/lib/chat/send-fetch";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
@@ -56,29 +57,22 @@ export type TreeRow = {
   message: PortalUIMessage;
 };
 
-type RequestAdmission = { kind: "message" | "approval" | "regenerate"; responseReceived: boolean; succeeded: boolean };
+type RequestAdmission = {
+  kind: "message" | "approval" | "regenerate";
+  responseReceived: boolean;
+  succeeded: boolean;
+  messageId?: string;
+  body?: Record<string, unknown>;
+};
 
 function pathTo(rows: Map<string, TreeRow>, leafId: string | null): TreeRow[] {
   const out: TreeRow[] = [];
   let cur = leafId ? rows.get(leafId) : undefined;
   while (cur) {
-    out.unshift(cur);
+    out.push(cur);
     cur = cur.parentId ? rows.get(cur.parentId) : undefined;
   }
-  return out;
-}
-
-function childrenOf(rows: Map<string, TreeRow>, parentId: string | null) {
-  return [...rows.values()].filter((r) => r.parentId === parentId).sort((a, b) => a.createdAt - b.createdAt);
-}
-
-function descendLatest(rows: Map<string, TreeRow>, fromId: string) {
-  let cur = fromId;
-  for (;;) {
-    const kids = childrenOf(rows, cur);
-    if (!kids.length) return cur;
-    cur = kids[kids.length - 1].id;
-  }
+  return out.reverse();
 }
 
 const nowMs = () => Date.now();
@@ -124,6 +118,10 @@ export function Chat({
   const closeBrowser = useCallback(() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }, []);
   const [voiceActive, setVoiceActive] = useState(false);
   const [started, setStarted] = useState(!isNew);
+  const [persisted, setPersisted] = useState(!isNew);
+  const retryController = useRef<AbortController | null>(null);
+  const [checkingRetry, setCheckingRetry] = useState(false);
+  useEffect(() => () => retryController.current?.abort(), []);
   const [stopState, setStopState] = useState<"idle" | "pending" | "unconfirmed">("idle");
   const stopAttempt = useRef<Promise<boolean> | null>(null);
   const stopController = useRef<AbortController | null>(null);
@@ -230,6 +228,7 @@ export function Chat({
     Object.fromEntries(initialRows.map((r) => [r.id, r.feedback])),
   );
   const requestAdmission = useRef<RequestAdmission | null>(null);
+  const [failedAdmission, setFailedAdmission] = useState<RequestAdmission | null>(null);
   const rejectedSubmissionId = useRef<string | null>(null);
 
   const transport = useMemo(
@@ -239,14 +238,21 @@ export function Chat({
         fetch: async (input, init) => {
           const admission = init?.method?.toUpperCase() === "POST" ? requestAdmission.current : null;
           const response = await chatSendFetch(() => { if (!isNew && target?.kind === "bot") router.refresh(); })(input, init);
-          if (admission) { admission.responseReceived = true; admission.succeeded = response.ok; }
+          if (admission) {
+            admission.responseReceived = true;
+            admission.succeeded = response.ok;
+            if (response.ok) setPersisted(true);
+          }
           return response;
         },
         // appId/botId arrive per request (see targetBody) and only matter for a brand-new conversation.
         prepareSendMessagesRequest: ({ messages, trigger, body }) => {
           const base = { ...body, conversationId };
           const last = messages[messages.length - 1];
-          requestAdmission.current = { kind: trigger === "regenerate-message" ? "regenerate" : last?.role === "assistant" ? "approval" : "message", responseReceived: false, succeeded: false };
+          requestAdmission.current = {
+            kind: trigger === "regenerate-message" ? "regenerate" : last?.role === "assistant" ? "approval" : "message",
+            responseReceived: false, succeeded: false, messageId: last?.id, body,
+          };
           if (trigger === "regenerate-message") {
             return { body: { ...base, regenerate: true, parentId: last?.id } };
           }
@@ -285,6 +291,7 @@ export function Chat({
     },
     onFinish: () => upsertConversation({ id: conversationId, updatedAt: new Date().toISOString() }),
     onError: (err) => {
+      setFailedAdmission(requestAdmission.current);
       let msg = err.message;
       try {
         msg = JSON.parse(err.message).error ?? msg;
@@ -302,15 +309,14 @@ export function Chat({
   })).join("|");
   useEffect(() => { if (taskChanges) window.dispatchEvent(new Event("recent-tasks-changed")); }, [taskChanges]);
 
-  // The server refused the request before saving anything (busy, over the reply limit, …): take the message back into
-  // the composer, or show an answer's approval cards again, so what's on screen matches what's stored.
+  // Recover the exact unsaved draft or the server's current state of a rejected approval submission.
   const submittedDraft = useRef<{ messageId: string; text: string; mention: string | null } | null>(null);
   const rejectedDraft = useRef<{ messageId: string; text: string; files: UploadedFile[]; reply?: ReplyContext; mention: string | null } | null>(null);
   useEffect(() => {
     if (!error) return;
-    let body: { unsavedMessageId?: unknown; retryApprovalMessageId?: unknown } | null = null;
+    let body: { unsavedMessageId?: unknown; approvalState?: { messageId?: unknown; parts?: PortalUIMessage["parts"] } } | null = null;
     try {
-      body = JSON.parse(error.message) as { unsavedMessageId?: unknown; retryApprovalMessageId?: unknown };
+      body = JSON.parse(error.message);
     } catch {}
     const last = messages.at(-1);
     if (last?.role === "user" && body?.unsavedMessageId === last.id) {
@@ -321,12 +327,8 @@ export function Chat({
         files: last.parts.flatMap(part => part.type === "file" ? [{ id: part.url, url: part.url, filename: part.filename ?? "Attachment", mediaType: part.mediaType }] : []),
         reply: last.metadata?.replyTo, mention: draft?.mention ?? null };
       setMessages(messages.slice(0, -1));
-    } else if (last?.role === "assistant" && body?.retryApprovalMessageId === last.id) {
-      const reopened = last.parts.map((p) => {
-        if (!isToolUIPart(p) || p.state !== "approval-responded") return p;
-        return { ...p, state: "approval-requested", approval: { id: p.approval.id } } as unknown as typeof p;
-      });
-      setMessages([...messages.slice(0, -1), { ...last, parts: reopened }]);
+    } else if (last?.role === "assistant" && body?.approvalState?.messageId === last.id && Array.isArray(body.approvalState.parts)) {
+      setMessages([...messages.slice(0, -1), { ...last, parts: body.approvalState.parts }]);
     } else return;
     clearError();
   }, [error, messages, setMessages, clearError]);
@@ -359,6 +361,10 @@ export function Chat({
 
   /** Remember the current path before replacing it (branch switch, edit, regenerate). */
   const keepCurrentBranch = () => setStored(tree);
+
+  const branches = useMemo(() => indexMessageBranches(tree.values()), [tree]);
+  const retryAdmission = status === "error" && failedAdmission?.kind === "message" ? failedAdmission : null;
+  const failedMessage = retryAdmission ? messages.find(message => message.id === retryAdmission.messageId) : undefined;
 
   const streamingBusy = status === "submitted" || status === "streaming";
   const voiceSyncVersion = useRef(0);
@@ -495,12 +501,12 @@ export function Chat({
   const branchInfo = useCallback(
     (m: PortalUIMessage, index: number): BranchInfo | undefined => {
       const parentId = index > 0 ? messages[index - 1].id : null;
-      const siblings = childrenOf(tree, parentId);
+      const siblings = branches.siblings(parentId);
       if (siblings.length < 2) return undefined;
       const idx = siblings.findIndex((s) => s.id === m.id);
       const go = (to: number) => {
-        if (busy) return;
-        const leaf = descendLatest(tree, siblings[to].id);
+        if (busy || retryAdmission) return;
+        const leaf = branches.latestLeaf(siblings[to].id);
         setStored(tree);
         setReplyState(null);
         composerRef.current?.setReplyMention(null);
@@ -509,7 +515,7 @@ export function Chat({
       };
       return { index: idx, total: siblings.length, onPrev: () => go(idx - 1), onNext: () => go(idx + 1) };
     },
-    [messages, tree, busy, setMessages, conversationId],
+    [messages, tree, branches, busy, retryAdmission, setMessages, conversationId],
   );
 
   function begin() {
@@ -527,6 +533,7 @@ export function Chat({
   }
 
   async function syncVoiceConversation() {
+    setPersisted(true);
     begin();
     if (streamingBusy) return;
     const version = ++voiceSyncVersion.current;
@@ -583,7 +590,7 @@ export function Chat({
       if (!response.ok) throw new Error(result.error ?? "Command failed. Your draft has been kept.");
       setCommandOutput({ scope: commandScope, result });
       commandAttempt.current = null;
-      if (result.conversationId) begin();
+      if (result.conversationId) { setPersisted(true); begin(); }
       if (result.revision !== undefined) {
         commandRevisions.current.set(commandScope, Math.max(commandRevisions.current.get(commandScope) ?? 0, result.revision));
         setCatalogVersion((v) => v + 1);
@@ -603,7 +610,7 @@ export function Chat({
   }
   async function send(text: string, files: UploadedFile[], selectedReply = replyTo, ownedMention = composerRef.current?.getReplyMention() ?? null): Promise<boolean> {
     if (searchPendingRef.current) return false;
-    if (stopState !== "idle") return false;
+    if (stopState !== "idle" || retryAdmission) return false;
     if (!target || unavailable) { toast.error("Pick a model or bot first"); return false; }
     const parsed = parseHermesInput(text);
     const localFresh = target.kind === "bot" && parsed.kind === "command" && ["new", "reset"].includes(parsed.name);
@@ -623,6 +630,46 @@ export function Chat({
     );
     setReplyState(null);
     return true;
+  }
+
+  async function retryReply() {
+    if (retryController.current || searchPendingRef.current || stopTarget.current) return;
+    if (!retryAdmission || !failedMessage) {
+      cancelReply();
+      await regenerate({ body: targetBody });
+      return;
+    }
+
+    // A disconnected POST might already have committed. Check the server before deciding
+    // whether to reattach to the saved turn or repeat the exact same message identity.
+    const controller = new AbortController();
+    retryController.current = controller;
+    setCheckingRetry(true);
+    try {
+      const response = await fetch(`/api/chat/${conversationId}`, { cache: "no-store", signal: controller.signal });
+      if (!response.ok && !(isNew && response.status === 404)) throw new Error("Could not check whether your message was saved. Try again when connected.");
+      const snapshot: ConversationSnapshot | null = response.ok ? await response.json() : null;
+      if (controller.signal.aborted) return;
+      if (snapshot?.initialRows.some(row => row.id === failedMessage.id)) {
+        setPersisted(true);
+        const rows = new Map(snapshot.initialRows.map(row => [row.id, row]));
+        setStored(rows);
+        setMessages(pathTo(rows, snapshot.initialLeafId).map(row => row.message));
+        clearError();
+        if (snapshot.resume) await resumeStream();
+        else if (!snapshot.run && target?.kind !== "group" && snapshot.initialLeafId === failedMessage.id) {
+          // Queue dispatch can fail after the prompt commits. Retry that saved direct prompt.
+          await regenerate({ messageId: failedMessage.id, body: retryAdmission.body });
+        }
+      } else {
+        await sendMessage({ ...failedMessage, messageId: failedMessage.id }, { body: retryAdmission.body });
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted) toast.error(cause instanceof Error ? cause.message : "Could not check message status.");
+    } finally {
+      if (!controller.signal.aborted) setCheckingRetry(false);
+      retryController.current = null;
+    }
   }
 
   function editMessage(index: number, text: string) {
@@ -736,7 +783,7 @@ export function Chat({
           </div>
           <div className={cn("flex shrink-0 items-center gap-1", target?.kind === "group" && "ml-auto", centeredBotHeader && "z-10 col-start-2 row-start-1 justify-self-end", styles.controls)}>
             {voiceTarget && <VoiceControl key={`${target?.kind}:${target?.id}`} target={voiceTarget} conversationId={conversationId} name={target?.name ?? "Assistant"} icon={target?.icon}
-              disabled={unavailable || searchPending || (!voiceActive && busy)} onActiveChange={setVoiceActive}
+              disabled={unavailable || searchPending || !!retryAdmission || (!voiceActive && busy)} onActiveChange={setVoiceActive}
               onConversationChange={() => { void syncVoiceConversation().catch(() => {}); }}
               chatContext={streamingBusy ? [] : messages.slice(-8).map(m => ({ id: m.id, role: m.role, text: m.parts.map(p => p.type === "text" ? p.text : "").join("") }))} />}
             {user.isAdmin && <SpendingHealth />}
@@ -854,14 +901,14 @@ export function Chat({
                 {messages.map((m, i) => [
                   <TimeDivider key={`t-${m.id}`} at={m.metadata?.createdAt} previous={i > 0 ? messages[i - 1].metadata?.createdAt : undefined} />,
                   m.role === "user" ? (
-                    <UserMessage key={m.id} message={m} branch={branchInfo(m, i)} onEdit={busy || unavailable || searchPending ? undefined : (t) => editMessage(i, t)} onReply={busy || unavailable || searchPending ? undefined : () => chooseReply(m)} variant={variant} tint={tint} />
+                    <UserMessage key={m.id} message={m} branch={branchInfo(m, i)} onEdit={busy || unavailable || searchPending || retryAdmission ? undefined : (t) => editMessage(i, t)} onReply={busy || unavailable || searchPending || retryAdmission ? undefined : () => chooseReply(m)} variant={variant} tint={tint} />
                   ) : (
                     <AssistantMessage
                       key={m.id}
                       variant={variant}
                       message={m}
-                      readOnly={unavailable || searchPending || stopState !== "idle"}
-                      onReply={busy || unavailable || searchPending ? undefined : index => chooseReply(m, index)}
+                      readOnly={unavailable || searchPending || !!retryAdmission || stopState !== "idle"}
+                      onReply={busy || unavailable || searchPending || retryAdmission ? undefined : index => chooseReply(m, index)}
                       streaming={busy && i === messages.length - 1}
                       isLast={i === lastAssistantIdx}
                       branch={branchInfo(m, i)}
@@ -873,7 +920,7 @@ export function Chat({
                         void setMessageFeedback(conversationId, m.id, v);
                       }}
                       onRegenerate={
-                        busy || unavailable || searchPending
+                        busy || unavailable || searchPending || retryAdmission
                           ? undefined
                           : () => {
                               if (searchPendingRef.current) return;
@@ -901,7 +948,7 @@ export function Chat({
                         Open settings
                       </Link>
                     )}
-                    <button disabled={unavailable || searchPending || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => { if (!searchPendingRef.current && !stopTarget.current) { cancelReply(); regenerate({ body: targetBody }); } }}>
+                    <button disabled={unavailable || searchPending || checkingRetry || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => void retryReply()}>
                       Retry
                     </button>
                   </div>
@@ -927,7 +974,7 @@ export function Chat({
               {commandResult && <CommandResultCard result={commandResult} onClose={() => setCommandOutput(null)} />}
               {hermes && (!catalog || catalog.commands.some(c => c.name === "yolo")) && <SessionYoloStatus state={catalog?.yolo} />}
               <Composer
-                tools={target && <NativeSearchControl key={`${target.kind}:${target.id}`} target={target} conversationId={conversationId} started={started} busy={busy} onChange={searchChanged} />}
+                tools={target && <NativeSearchControl key={`${target.kind}:${target.id}`} target={target} conversationId={conversationId} started={persisted} busy={busy || !!retryAdmission} onChange={searchChanged} />}
                 ref={composerRef}
                 focusState={composerFocusState}
                 autoFocus={empty}
@@ -936,7 +983,7 @@ export function Chat({
                 voiceActive={voiceActive}
                 busy={busy}
                 stopping={stopState === "pending"}
-                sendDisabled={stopState !== "idle"}
+                sendDisabled={stopState !== "idle" || !!retryAdmission}
                 disabled={!target || unavailable || searchPending}
                 skills={skills}
                 hermesCommands={hermesCommands}

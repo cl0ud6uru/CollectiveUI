@@ -69,7 +69,7 @@ export type ToolEntry = {
 export const BUILTIN_TOOLS: { key: string; label: string; description: string; defaultApproval: ApprovalMode }[] = [
   { key: "agent_browser", label: "Agent browser", description: "Use a private browser on public sites, with an optional read-only view of the same page.", defaultApproval: "ask" },
   { key: "openai_web_search", label: "OpenAI native search", description: "Let a supported OpenAI API model search when needed. Chats can switch it off.", defaultApproval: "auto" },
-  { key: "web_search", label: "Web search (external)", description: "Search with your administrator's SearXNG, Brave or Bing provider.", defaultApproval: "auto" },
+  { key: "web_search", label: "Web search (external)", description: "Search with your administrator's SearXNG or Brave provider.", defaultApproval: "auto" },
   { key: "fetch_url", label: "Read web pages", description: "Fetch and read the text of a URL.", defaultApproval: "auto" },
   { key: "knowledge", label: "Knowledge files", description: "Search the files attached to this bot.", defaultApproval: "auto" },
   { key: "memory", label: "Memory", description: "Remember and forget facts about the user across chats.", defaultApproval: "auto" },

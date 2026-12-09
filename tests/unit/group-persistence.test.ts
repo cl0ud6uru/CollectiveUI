@@ -16,7 +16,7 @@ vi.mock("ai", async original => ({ ...await original<typeof import("ai")>(), cre
 } }));
 vi.mock("@/lib/settings", () => ({ getSetting: async () => ({ maxStepsCap: 6 }) }));
 vi.mock("@/lib/agent/memory", () => ({ memoryEnabled: async () => false }));
-vi.mock("@/lib/chat/store", async original => ({ ...await original<typeof import("@/lib/chat/store")>(), insertMessage: async () => {}, setCurrentLeaf: async () => {} }));
+vi.mock("@/lib/chat/store", async original => ({ ...await original<typeof import("@/lib/chat/store")>(), insertMessage: async () => {} }));
 vi.mock("@/lib/delegation/receipts", () => ({ receiveGroupResults: async () => {} }));
 import { runGroupTurn } from "@/lib/agent/group";
 import { db } from "@/db";
@@ -24,7 +24,7 @@ import { toolCalls } from "@/db/schema";
 
 beforeAll(async () => {
   await f.engine!.exec(`
-    CREATE TABLE conversations (id text primary key, updated_at timestamptz);
+    CREATE TABLE conversations (id text primary key, updated_at timestamptz, current_leaf_id text);
     INSERT INTO conversations VALUES ('chat', now());
     CREATE TABLE tool_calls (id text primary key, provider_call_id text, conversation_id text, message_id text,
       run_id text, user_id text, bot_id text, tool_name text, input jsonb, output jsonb, status text, decided_by text,
@@ -34,6 +34,16 @@ beforeAll(async () => {
 afterAll(async () => { await f.engine!.close(); });
 
 describe("group tool audit persistence", () => {
+  it.each([["question", "reply"], ["other-branch", "other-branch"]])(
+    "saves a group turn without displacing the selected leaf %s", async (selected, expected) => {
+      await runGroupTurn({ principal: { user: { id: "alice" } }, conversation: { id: "chat" }, members: [],
+        history: [{ id: "question", role: "user", parts: [{ type: "text", text: "Hello" }] }] } as never);
+      await f.engine!.query("UPDATE conversations SET current_leaf_id = $1 WHERE id = 'chat'", [selected]);
+      await f.onEnd!({ responseMessage: { id: "reply", role: "assistant", parts: [{ type: "text", text: "Answer" }] } });
+      const state = await f.engine!.query("SELECT current_leaf_id FROM conversations WHERE id = 'chat'");
+      expect(state.rows).toEqual([{ current_leaf_id: expected }]);
+    },
+  );
   it("commits group tool input/output containing NULs and lone surrogates to PostgreSQL JSONB", async () => {
     await runGroupTurn({ principal: { user: { id: "alice" } }, conversation: { id: "chat" }, members: [], history: [] } as never);
     const message: PortalUIMessage = { id: "answer", role: "assistant", parts: [

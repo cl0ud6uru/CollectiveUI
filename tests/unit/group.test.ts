@@ -62,3 +62,17 @@ it("keeps authorized inline image content while merging teammate and user turns"
   expect(transcript).toHaveLength(1);
   expect(transcript[0].content).toEqual(expect.arrayContaining([{ type: "file", data: url, mediaType: "image/png" }]));
 });
+
+it("keeps the full resolved text for the group model", () => {
+  const text = "x".repeat(100_000) + "Please summarize the final table.";
+  expect(groupTranscript([{ id: "prompt", role: "user", parts: [{ type: "text", text }] }], "writer"))
+    .toEqual([{ role: "user", content: text }]);
+});
+
+it("preserves original Hermes documents and their names, and filters unresolved URLs", () => {
+  const file = { type: "file" as const, filename: "report.pdf", mediaType: "application/pdf", url: "data:application/pdf;base64,JVBERg==" };
+  const history: PortalUIMessage[] = [{ id: "prompt", role: "user", parts: [file, { ...file, url: "/api/files/other" }] }];
+  expect(groupTranscript(history, "writer", "hermes")).toEqual([{ role: "user", content: [
+    { type: "file", mediaType: file.mediaType, data: file.url, filename: file.filename },
+  ] }]);
+});

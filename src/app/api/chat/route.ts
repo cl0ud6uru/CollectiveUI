@@ -2,7 +2,7 @@ import { nativeSearchSelection } from "@/lib/agent/native-search";
 import { isDockerHermes } from "@/lib/docker-hermes/policy";
 import { authorizeDockerStream } from "@/lib/docker-hermes/store";
 import { createUIMessageStreamResponse } from "ai";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { conversations, messages, type Conversation, type Message } from "@/db/schema";
@@ -108,12 +108,15 @@ async function groupTurn(req: Request, p: Principal, conv: Conversation, body: B
     if (byId.has(body.message.id)) throw new HttpError(409, "Duplicate message id");
     const userMsg = await userMessageOf(body.message);
     if (body.replyTo) userMsg.metadata!.replyTo = resolveReplyReference(rows, conv.id, parentId, body.replyTo, "Group", new Set(members.map(member => member.bot.id)));
-    await insertMessage(conv.id, userMsg, parentId);
-    await setCurrentLeaf(conv.id, userMsg.id);
+    await db.transaction(async tx => {
+      await insertMessage(conv.id, userMsg, parentId, {}, tx);
+      await setCurrentLeaf(conv.id, userMsg.id, {}, tx);
+    });
     history = [...pathTo(rows, parentId).map(rowToUIMessage), userMsg];
   } else if (body.regenerate && body.parentId) {
     const parent = byId.get(body.parentId);
     if (!parent || parent.role !== "user") throw new HttpError(400, "Can only regenerate a reply to a user message");
+    await setCurrentLeaf(conv.id, parent.id);
     history = pathTo(rows, parent.id).map(rowToUIMessage);
   } else {
     throw new HttpError(400, "Nothing to do");
@@ -125,6 +128,7 @@ async function groupTurn(req: Request, p: Principal, conv: Conversation, body: B
 
 export async function POST(req: Request) {
   let body: Body | undefined;
+  let approvalConversationId: string | undefined;
   try {
     const p = await requirePrincipal();
     assertMutationRequest(req);
@@ -180,6 +184,8 @@ export async function POST(req: Request) {
       if (body.replyTo) userMessage.metadata!.replyTo = await resolveStoredReplyReference(conv.id, parentId, body.replyTo, bot?.name ?? app.name);
       run = await startRun({ principal: p, conversation: conv, bot, app, userMessage, parentId });
     } else if (body.message?.role === "assistant") {
+      // Ownership and target access were verified above.
+      approvalConversationId = conv.id;
       // Approval answers: only {approved, reason} per approval id are taken from the client.
       run = await continueRun({ principal: p, conversation: conv, messageId: body.message.id, decisions: decisionsFromClientParts(body.message.parts) });
       continuation = true;
@@ -206,8 +212,14 @@ export async function POST(req: Request) {
           if (!saved) return Response.json({ error, unsavedMessageId: body.message.id }, { status });
         } catch { /* Database uncertainty: retain the message until the user reloads. */ }
       }
-      if (!body?.regenerate && body?.message?.role === "assistant" && [400, 404, 409, 429].includes(status))
-        return Response.json({ error, retryApprovalMessageId: body.message.id }, { status });
+      if (approvalConversationId && body?.message?.role === "assistant" && [400, 404, 409, 429].includes(status)) {
+        // Expiry or another tab can settle a decision even when admission returned an error.
+        try {
+          const [saved] = await db.select({ messageId: messages.id, parts: messages.parts }).from(messages)
+            .where(and(eq(messages.id, body.message.id), eq(messages.conversationId, approvalConversationId), eq(messages.role, "assistant"))).limit(1);
+          if (saved) return Response.json({ error, approvalState: saved }, { status });
+        } catch { /* Keep the visible error when the durable state cannot be read. */ }
+      }
       return Response.json({ error }, { status });
     }
     return errorResponse(err);

@@ -1,5 +1,6 @@
 import { NativeRunBudgetError } from "@/lib/llm/run-budget-policy";
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import { tool } from "ai";
 import { z } from "zod";
 import { db } from "@/db";
@@ -13,25 +14,39 @@ export async function searchKnowledge(botId: string, query: string, k = 6, usage
     filename: attachments.filename,
     chunkIndex: knowledgeChunks.chunkIndex,
   };
-  const vec = await embedTexts([query], { botId, ...usage }, { usage: scope }).catch(error => { if (error instanceof NativeRunBudgetError) throw error; return null; });
-  if (vec) {
-    const rows = await db
-      .select(cols)
-      .from(knowledgeChunks)
-      .innerJoin(attachments, eq(attachments.id, knowledgeChunks.attachmentId))
-      .where(and(eq(knowledgeChunks.botId, botId), sql`${knowledgeChunks.embedding} is not null`))
-      .orderBy(sql`${knowledgeChunks.embedding} <=> ${`[${vec[0].join(",")}]`}::vector`)
-      .limit(k);
-    if (rows.length) return rows;
-  }
-  // Fallback: Postgres full-text search.
+  const vec = await embedTexts([query], { botId, ...usage }, { usage: scope }).catch(error => {
+    if (error instanceof NativeRunBudgetError) throw error;
+    return null;
+  });
   const q = sql`websearch_to_tsquery('english', ${query})`;
-  return db
-    .select(cols)
-    .from(knowledgeChunks)
-    .innerJoin(attachments, eq(attachments.id, knowledgeChunks.attachmentId))
-    .where(and(eq(knowledgeChunks.botId, botId), sql`${knowledgeChunks.tsv} @@ ${q}`))
-    .orderBy(sql`ts_rank(${knowledgeChunks.tsv}, ${q}) desc`)
+  const textRank = sql<number>`ts_rank(${knowledgeChunks.tsv}, ${q})`;
+  const queryVector = vec?.[0];
+  // Files uploaded without embeddings, or with a different vector dimension, remain searchable by text.
+  const compatible = queryVector && sql`vector_dims(${knowledgeChunks.embedding}) = ${queryVector.length}`;
+  const textCandidates = db.select({
+    ...cols, id: knowledgeChunks.id, lexical: sql<boolean>`true`.as("lexical"),
+    distance: sql<number>`-(${textRank})`.as("distance"),
+  })
+    .from(knowledgeChunks).innerJoin(attachments, eq(attachments.id, knowledgeChunks.attachmentId))
+    .where(and(eq(knowledgeChunks.botId, botId), sql`${knowledgeChunks.tsv} @@ ${q}`,
+      compatible ? or(isNull(knowledgeChunks.embedding), sql`not (${compatible})`) : undefined))
+    .orderBy(desc(textRank), knowledgeChunks.id).limit(k);
+  if (!queryVector || !compatible) {
+    return (await textCandidates).map(({ content, filename, chunkIndex }) => ({ content, filename, chunkIndex }));
+  }
+  const distance = sql<number>`${knowledgeChunks.embedding} <=> ${`[${queryVector.join(",")}]`}::vector`;
+  const semanticCandidates = db.select({
+    ...cols, id: knowledgeChunks.id, lexical: sql<boolean>`false`.as("lexical"),
+    distance: distance.as("distance"),
+  })
+    .from(knowledgeChunks).innerJoin(attachments, eq(attachments.id, knowledgeChunks.attachmentId))
+    .where(and(eq(knowledgeChunks.botId, botId), compatible))
+    .orderBy(distance, knowledgeChunks.id).limit(k);
+  // Interleave the two disjoint top-k lists. Their rank scores use different scales.
+  const candidates = unionAll(textCandidates, semanticCandidates).as("candidates");
+  return db.select({ content: candidates.content, filename: candidates.filename, chunkIndex: candidates.chunkIndex })
+    .from(candidates)
+    .orderBy(sql`row_number() over (partition by ${candidates.lexical} order by ${candidates.distance}, ${candidates.id})`, desc(candidates.lexical))
     .limit(k);
 }
 

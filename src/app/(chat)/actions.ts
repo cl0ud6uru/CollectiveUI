@@ -27,7 +27,7 @@ import { lockUserRuns } from "@/lib/runs/lock";
 import { stopRuns } from "@/lib/runs/store";
 import { withoutOpenAIMetadata } from "@/lib/agent/replay";
 import { isGrantable, toolGrantName } from "@/lib/agent/tool-names";
-import { getAccessibleBot, getAccessibleModel, getOwnedConversation, listAccessibleBots, HttpError } from "@/lib/authz";
+import { getAccessibleBot, getAccessibleModel, getOwnedConversation, HttpError } from "@/lib/authz";
 import { CLIENT_ID_RE } from "@/lib/ids";
 import { openSideChat } from "@/lib/chat/side";
 import { assertDefaultBot } from "@/lib/chat/targets";

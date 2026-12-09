@@ -11,7 +11,6 @@ type SearchResult = { title: string; url: string; snippet: string };
 
 async function search(ctx: AgentCtx, query: string, count: number): Promise<SearchResult[]> {
   const cfg = ctx.toolSettings.webSearch;
-  const key = webSearchApiKey(ctx.toolSettings);
   if (cfg.provider === "searxng") {
     const url = new URL("/search", cfg.url);
     url.searchParams.set("q", query);
@@ -23,22 +22,14 @@ async function search(ctx: AgentCtx, query: string, count: number): Promise<Sear
   }
   if (cfg.provider === "brave") {
     const res = await fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${count}`, {
-      headers: { "X-Subscription-Token": key ?? "", Accept: "application/json" },
+      headers: { "X-Subscription-Token": webSearchApiKey(ctx.toolSettings) ?? "", Accept: "application/json" },
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(`Search failed: ${res.status}`);
     const body = (await res.json()) as { web?: { results: { title: string; url: string; description: string }[] } };
     return (body.web?.results ?? []).map((r) => ({ title: r.title, url: r.url, snippet: r.description }));
   }
-  if (cfg.provider === "bing") {
-    const res = await fetch(`https://api.bing.microsoft.com/v7.0/search?q=${encodeURIComponent(query)}&count=${count}`, {
-      headers: { "Ocp-Apim-Subscription-Key": key ?? "" },
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) throw new Error(`Search failed: ${res.status}`);
-    const body = (await res.json()) as { webPages?: { value: { name: string; url: string; snippet: string }[] } };
-    return (body.webPages?.value ?? []).map((r) => ({ title: r.name, url: r.url, snippet: r.snippet }));
-  }
+  if (cfg.provider === "bing") throw new Error("Bing Web Search was retired. Ask an admin to configure Brave Search or SearXNG.");
   throw new Error("Web search is not configured. Ask an admin to set a search provider.");
 }
 

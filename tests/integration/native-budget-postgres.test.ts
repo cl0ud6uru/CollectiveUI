@@ -269,13 +269,14 @@ describe.skipIf(!enabled)('required dedicated PostgreSQL native budget proof', (
     expect(await q.db.select().from(q.schema.memories)).toHaveLength(1);
   }, 30000);
 
-  it('preserves the merged exhausted-step approval preflight before committing a decision', async () => {
+  it('closes final-step approvals without dispatching a tool or admitting a later decision', async () => {
     const harness = await setupHarness(false, 1); const { executeRun } = await import('@/lib/runs/execute'); const { continueRun } = await import('@/lib/runs/store');
     provider({ tool: { name: 'remember', args: { fact: 'Must stay unapproved' } } });
     const setup = await start(harness, 'Synthetic last-step approval'); await executeRun(setup.run.id);
-    const before = (await saved(setup.run.messageId)).parts; const approval = (before as { state?: string; approval?: { id: string } }[]).find(part => part.state === 'approval-requested')!.approval!.id;
+    const parts = (await saved(setup.run.messageId)).parts as { state?: string; approval?: { id: string } }[];
+    const approval = parts.find(part => part.state === 'output-denied')!.approval!.id;
     await expect(continueRun({ principal: harness.principal, conversation: setup.conversation, messageId: setup.run.messageId, decisions: new Map([[approval, { approved: true }]]) })).rejects.toMatchObject({ status: 409 });
-    expect((await saved(setup.run.messageId)).parts).toEqual(before); expect(await q.db.select().from(q.schema.memories)).toHaveLength(0); expect(calls).toHaveLength(1);
+    expect((await saved(setup.run.messageId)).parts).toContainEqual(expect.objectContaining({state:'output-denied',approval:expect.objectContaining({id:approval,approved:false})})); expect(await q.db.select().from(q.schema.memories)).toHaveLength(0); expect(calls).toHaveLength(1);
   }, 30000);
 
   async function pausedChild() {

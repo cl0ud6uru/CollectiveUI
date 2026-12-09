@@ -30,6 +30,23 @@ describe("Auth.js callback provider regressions", () => {
     expect(session.user).toMatchObject({ id: "directory-id", sessionVersion: 7, mustChangePassword: false });
     expect(JSON.stringify(session)).not.toContain("synthetic-token");
   });
+  it.each([true, false])("preserves existing memberships if overage groups cannot be read (access token=%s)", async hasToken => {
+    const c = await config();
+    mocks.groups.mockRejectedValue(new Error("Graph unavailable"));
+    const callback = c.callbacks!.jwt!({ token: {}, account: { provider: "microsoft-entra-id",
+      ...(hasToken ? { access_token: "synthetic-token" } : {}) },
+      profile: { preferred_username: "member@example.invalid", _claim_names: { groups: "source" } } } as never);
+    await expect(callback).rejects.toThrow();
+    expect(mocks.sync).not.toHaveBeenCalled();
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+  it("applies a successfully verified empty Entra membership", async () => {
+    const c = await config();
+    mocks.groups.mockResolvedValue([]);
+    await c.callbacks!.jwt!({ token: {}, account: { provider: "microsoft-entra-id", access_token: "synthetic-token" },
+      profile: { preferred_username: "member@example.invalid", _claim_names: { groups: "source" } } } as never);
+    expect(mocks.sync).toHaveBeenCalledWith(expect.objectContaining({ groups: [] }));
+  });
   it("binds local credentials to the version read at verification, and restricts temporary sessions", async () => {
     const c = await config(); mocks.state.mockResolvedValue({ mustChangePassword: true });
     const token = await c.callbacks!.jwt!({ token: {}, user: { id: "local-id", sessionVersion: 3 }, account: { provider: "local" } } as never);

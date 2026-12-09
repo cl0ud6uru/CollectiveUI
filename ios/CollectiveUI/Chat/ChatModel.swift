@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import ImageIO
 import UniformTypeIdentifiers
 import CollectiveKit
 
@@ -286,7 +287,7 @@ final class ChatModel {
     }
 
     var canRetryOriginalMessage: Bool {
-        sessionClient != nil && conversationState.persistenceIssue == nil && needsMessageStatusCheck && confirmedMissingSubmission && pendingDraft != nil && !isGroup && !isCheckingMessageStatus && !isStreaming && !isExecutingCommand && !isReadOnly && !isUnavailable
+        sessionClient != nil && conversationState.persistenceIssue == nil && needsMessageStatusCheck && confirmedMissingSubmission && pendingDraft != nil && !isCheckingMessageStatus && !isStreaming && !isExecutingCommand && !isReadOnly && !isUnavailable
     }
 
     var showsTypingIndicator: Bool {
@@ -1011,6 +1012,10 @@ final class ChatModel {
 
     func addAttachment(data: Data, filename: String, mediaType: String) {
         guard let api = sessionClient else { return }
+        guard data.count <= Multipart.maximumFileBytes else {
+            app.showBanner(AttachmentSizeError.tooLarge.localizedDescription, isError: true)
+            return
+        }
         let attachment = ComposerAttachment(
             id: UUID(),
             filename: filename,
@@ -1038,18 +1043,31 @@ final class ChatModel {
     }
 
     func importFile(at url: URL) {
+        guard let api = sessionClient else { return }
+        let id = UUID()
+        let mediaType = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        attachments.append(ComposerAttachment(id: id, filename: url.lastPathComponent, mediaType: mediaType,
+            progress: 0, uploaded: nil, errorText: nil, previewData: nil))
         let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                url.stopAccessingSecurityScopedResource()
+        Task {
+            do {
+                let (body, preview) = try await Task.detached(priority: .userInitiated) {
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let body = try Multipart.prepare(fileAt: url, mimeType: mediaType)
+                    let preview = mediaType.hasPrefix("image/") ? attachmentThumbnail(at: url) : nil
+                    return (body, preview)
+                }.value
+                defer { body.remove() }
+                guard sessionClient === api, let index = attachments.firstIndex(where: { $0.id == id }) else { return }
+                attachments[index].previewData = preview
+                let file = try await api.upload(prepared: body) { fraction in
+                    Task { @MainActor in self.updateProgress(id, fraction: fraction) }
+                }
+                finishUpload(id, file: file, errorText: nil)
+            } catch {
+                guard sessionClient === api else { return }
+                finishUpload(id, file: nil, errorText: error.localizedDescription)
             }
-        }
-        do {
-            let data = try Data(contentsOf: url)
-            let mediaType = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            addAttachment(data: data, filename: url.lastPathComponent, mediaType: mediaType)
-        } catch {
-            app.showBanner("Couldn't read \(url.lastPathComponent): \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -1068,4 +1086,19 @@ final class ChatModel {
         attachments[index].errorText = errorText
         attachments[index].progress = 1
     }
+}
+
+/// Persist only the composer-sized preview alongside the draft.
+private func attachmentThumbnail(at url: URL) -> Data? {
+    let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 160,
+          ] as CFDictionary) else { return nil }
+    let bytes = NSMutableData()
+    guard let target = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(target, image, nil)
+    return CGImageDestinationFinalize(target) ? bytes as Data : nil
 }

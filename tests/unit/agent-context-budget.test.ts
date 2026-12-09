@@ -101,6 +101,20 @@ describe("bounded model context", () => {
     expect(messages[0].content).toMatchObject([{ type: "file", data: { type: "url", url: expect.any(URL) } }]);
   });
 
+  it("budgets the Hermes file manifest while retaining native prompt and transport checks", async () => {
+    const pdf = (bytes: number) => [{ role: "user", content: [{ type: "file", mediaType: "application/pdf",
+      filename: "scan.pdf", data: new Uint8Array(bytes) }] }] as ModelMessage[];
+    const settings = { inputBudgetTokens: 14_336, instructions: "Policy" };
+    const prompt = pdf(64 * 1024);
+    await expect(compactModelContext(prompt, settings)).rejects.toThrow(/latest turn/i);
+    const result = await compactModelContext(prompt, { ...settings, hermesAttachments: true });
+    expect(result.messages).toEqual(prompt);
+    await expect(compactModelContext(pdf(8 * 1024 * 1024 + 1), { ...settings, hermesAttachments: true })).rejects.toThrow(/8 MiB/);
+    const remote = [{ role: "user", content: [{ type: "file", mediaType: "application/pdf",
+      data: { type: "url", url: new URL("https://example.test/file") } }] }] as ModelMessage[];
+    await expect(compactModelContext(remote, { ...settings, hermesAttachments: true })).rejects.toThrow(/remote/i);
+  });
+
   it("accounts for tagged inline bytes, base64 and text from the SDK", async () => {
     const file = (mediaType: string, data: unknown) => [{ role: "user", content: [{ type: "file", mediaType, data }] }] as ModelMessage[];
     const bytes = new Uint8Array(256 * 1024);

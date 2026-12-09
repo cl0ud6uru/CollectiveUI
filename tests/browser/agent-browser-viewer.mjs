@@ -40,7 +40,7 @@ const moduleCss = await readFile(moduleCssPath, 'utf8');
 const classNames = [...new Set([...moduleCss.matchAll(/\.([a-zA-Z_][a-zA-Z0-9_-]*)/g)].map(match => match[1]))];
 const bundle = await build({ entryPoints: [entry], bundle: true, write: false, outdir: dir, platform: 'browser', format: 'iife', jsx: 'automatic', nodePaths: [path.join(root, 'node_modules')], alias: { '@': path.join(root, 'src') }, plugins: [{
   name: 'fixture-css-modules', setup(build) {
-    build.onLoad({ filter: /\.module\.css$/ }, async args => ({ contents: `export default ${JSON.stringify(Object.fromEntries(classNames.map(name => [name, name])))}`, loader: 'js' }));
+    build.onLoad({ filter: /\.module\.css$/ }, () => ({ contents: `export default ${JSON.stringify(Object.fromEntries(classNames.map(name => [name, name])))}`, loader: 'js' }));
   },
 }] });
 const css = await postcss([tailwind({ base: root })]).process(await readFile(path.join(root, 'src/app/globals.css'), 'utf8'), { from: path.join(root, 'src/app/globals.css') });

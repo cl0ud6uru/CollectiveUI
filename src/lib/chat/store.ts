@@ -79,8 +79,8 @@ export function latestLeaf<T extends { id: string; parentId: string | null; crea
   }
 }
 
-/** Plain text used for full-text search and titles. */
-export function partsToText(parts: unknown[]): string {
+/** User-visible message text, including labels for attachments. */
+export function messageText(parts: unknown[]): string {
   return parts
     .map((p) => {
       const part = p as { type: string; text?: string; filename?: string };
@@ -89,8 +89,12 @@ export function partsToText(parts: unknown[]): string {
       return "";
     })
     .filter(Boolean)
-    .join("\n")
-    .slice(0, 100_000);
+    .join("\n");
+}
+
+/** Bounded text used for full-text search and titles. */
+export function partsToText(parts: unknown[]): string {
+  return messageText(parts).slice(0, 100_000);
 }
 
 export async function insertMessage(

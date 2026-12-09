@@ -20,7 +20,7 @@ import { readEvents, type StoredEvent } from "./log";
 import { stopProviderRun } from "./provider-stop";
 import { closeOpenParts, openStreamIdsOf, rebuildMessage, replayFilter } from "./replay";
 import { finalizeRunTx, type FinalizeFrom } from "./state";
-import { abortQueuedRun } from "./store";
+import { abortQueuedRun, afterNativeApprovalExpired, expireNativeApprovalTx } from "./store";
 import { FINAL_STATUSES, runConfig, type AgentRun, type FinalStatus } from "./types";
 
 export const WORKER_LOST = "The worker running this reply stopped. Try again.";
@@ -152,6 +152,28 @@ async function interruptStale(): Promise<number> {
     }
   }
   return n;
+}
+
+/** Settle unattended native approvals whose execution budget can no longer admit a decision. */
+export async function expireWaitingApprovals() {
+  const native = sql`${agentRuns.resumeState}->'native'`;
+  const candidates = await db.select({ id: agentRuns.id }).from(agentRuns).where(and(
+    eq(agentRuns.status, "waiting"),
+    sql`(${native}->'deadlineAt' <= to_jsonb(${Date.now()}::bigint)
+      or ${native}->'stepsUsed' >= ${native}->'maxSteps')`,
+  )).orderBy(agentRuns.updatedAt, agentRuns.id).limit(STALE_BATCH);
+  for (const { id } of candidates) {
+    try {
+      const expired = await db.transaction(async tx => {
+        const [run] = await tx.select().from(agentRuns)
+          .where(and(eq(agentRuns.id, id), eq(agentRuns.status, "waiting"))).for("update", { skipLocked: true });
+        return run && expireNativeApprovalTx(tx, run);
+      });
+      if (expired) await afterNativeApprovalExpired(expired);
+    } catch (err) {
+      console.error(`[runs] could not expire native approval for ${id}`, err);
+    }
+  }
 }
 
 async function requeueLost(afterMs: number): Promise<{ requeued: number; cancelled: number }> {
@@ -319,6 +341,7 @@ export async function sweepRuns(opts: { startup?: boolean } = {}): Promise<Sweep
   await step("interrupting stale runs", async () => {
     out.interrupted = await interruptStale();
   });
+  await step("expiring native approvals", expireWaitingApprovals);
   await step("re-enqueueing lost runs", async () => {
     Object.assign(out, await requeueLost(opts.startup ? 0 : runConfig().requeueAfterMs));
   });

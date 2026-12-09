@@ -57,6 +57,7 @@ import { loadPrincipal } from '@/lib/auth/groups';
 import { deleteAllChatGPTConnections, openCredentialSecret } from '@/lib/llm/chatgpt/store';
 import { importSIWCProfile, unifiedAccountView } from '@/lib/llm/chatgpt/account';
 import { setUserDisabled } from '@/app/admin/actions';
+import { rewrapWorkflowPayloads } from '@/lib/workflow-rewrap';
 
 const HOST_ID = 'urn:uuid:123e4567-e89b-42d3-a456-426614174000';
 const SCOPE = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct';
@@ -154,6 +155,19 @@ async function transfer(enableCodex = false) {
 const attempt = async (id: string) => (await db.select().from(schema.chatgptCompanionAttempts).where(eq(schema.chatgptCompanionAttempts.id, id)))[0];
 
 describe('owner-bound native companion activation', () => {
+  it('preserves a paired companion through key retirement and the signed recovery window', async ({ onTestFinished }) => {
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv('ENCRYPTION_KEYS', 'old:fixture-old,new:fixture-new');
+    vi.stubEnv('ENCRYPTION_PRIMARY_KID', 'old');
+    const { attemptId, authorization, envelope, recovery } = await transfer();
+    await receiveCompanion(attemptId, authorization, envelope);
+    vi.stubEnv('ENCRYPTION_PRIMARY_KID', 'new');
+    expect((await rewrapWorkflowPayloads()).changed).toBe(1);
+    vi.stubEnv('ENCRYPTION_KEYS', 'new:fixture-new');
+    expect((await rewrapWorkflowPayloads()).changed).toBe(0);
+    const ack = await recoverCompanion(attemptId, authorization, recovery);
+    expect(ack.body.state).toBe('complete');
+  });
   it('composes the real client, local callback, encrypted transfer, HTTP receiver and unified store', async () => {
     const actual = await vi.importActual<typeof import('@/lib/llm/chatgpt/siwc')>('@/lib/llm/chatgpt/siwc');
     fixture.validation.mockImplementation(actual.validateSIWCCredential);

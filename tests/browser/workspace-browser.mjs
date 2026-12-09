@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, writeFile, readFile, mkdir, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { finished } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -56,7 +57,7 @@ const server = createServer(async (req, res) => {
    }
    res.write(JSON.stringify({type:'output',text:'workspace ready\n'})+'\n');res.end(JSON.stringify({type:'exit',code:0,reason:'exit'})+'\n');return;
   }
-  if(url.pathname==='/api/workspace/upload'){for await(const chunk of req){}files['uploads/fixture/inventory.csv']='uploaded';res.end(JSON.stringify({path:'uploads/fixture/inventory.csv',bytes:8}));return;}
+  if(url.pathname==='/api/workspace/upload'){await finished(req.resume());files['uploads/fixture/inventory.csv']='uploaded';res.end(JSON.stringify({path:'uploads/fixture/inventory.csv',bytes:8}));return;}
   if(url.pathname==='/api/workspace/files'){res.setHeader('Content-Type','application/octet-stream');res.setHeader('Content-Disposition',`attachment; filename="${path.basename(url.searchParams.get('path'))}"`);res.end(files[url.searchParams.get('path')] || 'binary fixture');return;}
  }
  res.setHeader('Content-Type','text/html');res.end('<html class="dark"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script src="/bundle.js"></script></body></html>');

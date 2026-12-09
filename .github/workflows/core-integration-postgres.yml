@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   core-integration:
-    name: Provider round trips, model routing and durable runs
+    name: Providers, durable runs, knowledge search and admin settings
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -53,6 +53,8 @@ jobs:
           tests/integration/model-routing.test.ts
           tests/integration/runs-exec.test.ts
           tests/integration/runs-web.test.ts
+          tests/integration/knowledge-search.test.ts
+          tests/integration/admin-apps.test.ts
           --maxWorkers=1 --reporter=default --reporter=json
           --outputFile=core-integration-results.json
       - name: Require every selected suite and case to execute

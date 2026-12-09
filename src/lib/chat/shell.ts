@@ -1,8 +1,9 @@
 import "server-only";
-import { and, count, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import type { TargetOption } from "@/components/chat/types";
 import { db } from "@/db";
-import { aiApps, codexBotConfigs, conversationBots, conversations, folders, inboxItems, userBotPrefs } from "@/db/schema";
+import { unreadInboxCount } from "@/lib/inbox";
+import { aiApps, codexBotConfigs, conversationBots, conversations, folders, userBotPrefs } from "@/db/schema";
 import type { Principal } from "@/lib/auth/groups";
 import { listAccessibleBots, listAccessibleModels } from "@/lib/authz";
 import { orderBots } from "@/lib/bots/navigation";
@@ -16,7 +17,7 @@ import { personalPlanStatus } from "@/lib/chat/targets";
 
 /** Everything the chat shell (web sidebar, native app home) shows for one person. */
 export async function loadShell(p: Principal) {
-  const [unfilteredConvs, folderRows, apps, bots, branding, [unread], prefs, tasks, codexRows] = await Promise.all([
+  const [unfilteredConvs, folderRows, apps, bots, branding, unread, prefs, tasks, codexRows] = await Promise.all([
     db
       .select({
         id: conversations.id,
@@ -38,10 +39,7 @@ export async function loadShell(p: Principal) {
     listAccessibleModels(p),
     listAccessibleBots(p),
     getPublicBranding(),
-    db
-      .select({ n: count() })
-      .from(inboxItems)
-      .where(and(eq(inboxItems.userId, p.user.id), isNull(inboxItems.readAt))),
+    unreadInboxCount(p.user.id),
     db.select().from(userBotPrefs).where(eq(userBotPrefs.userId, p.user.id)),
     loadRecentTasks(p),
     db.select({ botId: codexBotConfigs.botId }).from(codexBotConfigs),
@@ -108,6 +106,6 @@ export async function loadShell(p: Principal) {
     folders: folderRows,
     apps: appOptions,
     bots: botOptions,
-    inboxUnread: unread?.n ?? 0,
+    inboxUnread: unread,
   };
 }

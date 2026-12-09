@@ -19,6 +19,8 @@ vi.mock("@/lib/mcp/member-connections", () => ({ rewrapMemberMcpSecrets: async (
 
 import { db, schema } from "@/db";
 import { AAD, decrypt, encrypt } from "@/lib/crypto";
+import { openTotp, sealTotp } from "@/lib/auth/factors";
+import { officialPlanTokenAad } from "@/lib/hermes-team/official-plan";
 import { rewrapAllSecrets } from "@/lib/secrets-rewrap";
 
 beforeAll(async () => {
@@ -67,6 +69,71 @@ function afterScan(table: unknown, mutate: () => Promise<unknown>) {
 }
 
 describe("startup secret rewrap concurrency", () => {
+  it("preserves enrolled and pending TOTP secrets, replay counters, and account binding after key retirement", async () => {
+    const oldKey = Buffer.alloc(32, 1).toString("base64"), newKey = Buffer.alloc(32, 2).toString("base64");
+    vi.stubEnv("ENCRYPTION_KEYS", `old:${oldKey},new:${newKey}`);
+    await db.insert(schema.localSecurity).values({ userId: "owner", userHandle: "handle",
+      totpSecretEnc: sealTotp("active-secret", "owner"), totpLastStep: 42 });
+    await db.insert(schema.authFlows).values({ hash: "pending", bindingHash: "browser", purpose: "totp-enroll",
+      userId: "owner", sessionVersion: 0, data: { totpEnc: sealTotp("pending-secret", "owner"), retained: "value" },
+      expiresAt: new Date(Date.now() + 60000) });
+    rotate();
+    expect(await rewrapAllSecrets()).toBe(2);
+    vi.stubEnv("ENCRYPTION_KEYS", `new:${newKey}`);
+    expect(await rewrapAllSecrets()).toBe(0);
+    const [active] = await db.select().from(schema.localSecurity);
+    const [flow] = await db.select().from(schema.authFlows);
+    expect(active.totpLastStep).toBe(42);
+    expect(flow.data.retained).toBe("value");
+    expect(openTotp(active.totpSecretEnc!, "owner")).toBe("active-secret");
+    expect(openTotp(flow.data.totpEnc, "owner")).toBe("pending-secret");
+    expect(() => openTotp(active.totpSecretEnc!, "other")).toThrow();
+  });
+  it("preserves a concurrently removed TOTP factor during rotation", async () => {
+    vi.stubEnv("ENCRYPTION_KEYS", `old:${Buffer.alloc(32, 1).toString("base64")},new:${Buffer.alloc(32, 2).toString("base64")}`);
+    await db.insert(schema.localSecurity).values({ userId: "owner", userHandle: "handle", totpSecretEnc: sealTotp("secret", "owner") });
+    const checked = afterScan(schema.localSecurity, () => db.update(schema.localSecurity).set({ totpSecretEnc: null })
+      .where(eq(schema.localSecurity.userId, "owner")));
+    rotate();
+    expect(await rewrapAllSecrets()).toBe(0);
+    checked();
+    expect((await db.select().from(schema.localSecurity))[0].totpSecretEnc).toBeNull();
+  });
+  it("rotates official account tokens and retains a live immutable sign-in until it completes", async () => {
+    const identity = { id: "connection", userId: "owner", clientId: "client", hostId: "host", subject: "subject" };
+    const now = new Date(), expiresAt = new Date(now.getTime() + 60000);
+    await db.insert(schema.officialPlanConnections).values({ ...identity, scopes: [], expiresAt,
+      tokenBundleEnc: encrypt("token-bundle", officialPlanTokenAad(identity)), catalog: [], catalogRevision: 1,
+      catalogExpiresAt: expiresAt, verifiedAt: now });
+    const attempt = { id: "attempt", userId: "owner", sessionVersion: 0, transportId: "transport", hostId: "host",
+      redirectUri: "https://fixture.invalid", stateHash: "0".repeat(64), returnTokenHash: "1".repeat(64),
+      expectedConnectionId: null, expectedRevision: null, expiresAt, createdAt: now };
+    await db.insert(schema.officialPlanAuthAttempts).values({ ...attempt,
+      payloadEnc: encrypt("fixture-pending-proof") });
+    rotate();
+    await expect(rewrapAllSecrets()).rejects.toThrow("official_plan_auth_attempts: 1");
+    const [connection] = await db.select().from(schema.officialPlanConnections);
+    const [pending] = await db.select().from(schema.officialPlanAuthAttempts);
+    expect(connection.revision).toBe(2);
+    expect(connection.catalogRevision).toBe(2);
+    expect(pending.payloadEnc).toMatch(/^v2\.old\./);
+    await db.update(schema.officialPlanAuthAttempts).set({ state: "cancelled" }).where(eq(schema.officialPlanAuthAttempts.id, pending.id));
+    vi.stubEnv("ENCRYPTION_KEYS", "new:synthetic-new-key");
+    expect(await rewrapAllSecrets()).toBe(0);
+    expect(decrypt(connection.tokenBundleEnc, officialPlanTokenAad(connection))).toBe("token-bundle");
+  });
+  it("keeps a claimed official token revision fenced across a rewrap attempt", async () => {
+    const identity = { id: "connection", userId: "owner", clientId: "client", hostId: "host", subject: "subject" };
+    const expiresAt = new Date(Date.now() + 60000);
+    const original = encrypt("token-bundle", officialPlanTokenAad(identity));
+    await db.insert(schema.officialPlanConnections).values({ ...identity, scopes: [], expiresAt, tokenBundleEnc: original,
+      catalog: [], catalogRevision: 1, catalogExpiresAt: expiresAt, verifiedAt: new Date() });
+    await db.insert(schema.officialPlanAuthOperations).values({ userId: "owner", sessionVersion: 0, connectionId: identity.id,
+      credentialRevision: 1, kind: "refresh" });
+    rotate();
+    await expect(rewrapAllSecrets()).rejects.toThrow("official_plan_connections: 1");
+    expect((await db.select().from(schema.officialPlanConnections))[0]).toMatchObject({ revision: 1, tokenBundleEnc: original });
+  });
   it("rotates each unchanged row and remains idempotent", async () => {
     await seedMcp(); await seedRoutine(); await seedTokens();
     await db.insert(schema.settings).values({ key: "tools", value: { disabledTools: ["workspace"], webSearch: { provider: "brave", apiKeyEnc: encrypt("old-search", AAD.webSearchKey) } } });
