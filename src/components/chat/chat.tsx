@@ -363,8 +363,10 @@ export function Chat({
   const keepCurrentBranch = () => setStored(tree);
 
   const branches = useMemo(() => indexMessageBranches(tree.values()), [tree]);
-  const retryAdmission = status === "error" && failedAdmission?.kind === "message" ? failedAdmission : null;
-  const failedMessage = retryAdmission ? messages.find(message => message.id === retryAdmission.messageId) : undefined;
+  const failedMessage = messages.at(-1);
+  // A partial assistant reply already proves the prompt was admitted. Keep its normal quote and regenerate actions.
+  const retryAdmission = status === "error" && failedAdmission?.kind === "message" &&
+    failedMessage?.role === "user" && failedMessage.id === failedAdmission.messageId ? failedAdmission : null;
 
   const streamingBusy = status === "submitted" || status === "streaming";
   const voiceSyncVersion = useRef(0);
