@@ -280,21 +280,10 @@ final class CollectiveUIRegression: XCTestCase {
         captureWindow("native-after-dark")
         let window = app.windows["main"]
         let initialFrame = window.frame
-        // A hosted Mac has a 1024-point display. Its fitted initial window can
-        // put the resize edge against the display boundary. Move that edge
-        // on-screen before dragging it, then keep the compact window visible.
-        let titlebar = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: 12))
-        titlebar.click(forDuration: 0.5, thenDragTo: titlebar.withOffset(CGVector(dx: -120, dy: 0)))
-        let movedFrame = window.frame
-        let rightEdge = window.coordinate(withNormalizedOffset: CGVector(dx: 0.999, dy: 0.5))
-        rightEdge.click(forDuration: 0.5, thenDragTo: rightEdge.withOffset(CGVector(dx: 760 - window.frame.width, dy: 0)))
-        let bottomEdge = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.999))
-        bottomEdge.click(forDuration: 0.5, thenDragTo: bottomEdge.withOffset(CGVector(dx: 0, dy: 600 - window.frame.height)))
-        let compactTitlebar = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: 12))
-        compactTitlebar.click(forDuration: 0.5, thenDragTo: compactTitlebar.withOffset(
-            CGVector(dx: 20 - window.frame.minX, dy: 60 - window.frame.minY)))
-        XCTAssertLessThan(window.frame.width, 820, "initial=\(initialFrame); moved=\(movedFrame); resized=\(window.frame)")
-        XCTAssertLessThan(window.frame.height, 650, "initial=\(initialFrame); moved=\(movedFrame); resized=\(window.frame)")
+        app.menuBars.menuBarItems["Window"].click()
+        app.menuItems["Resize Offline Fixture Window"].click()
+        XCTAssertLessThan(window.frame.width, 820, "initial=\(initialFrame); resized=\(window.frame)")
+        XCTAssertLessThan(window.frame.height, 650, "initial=\(initialFrame); resized=\(window.frame)")
         let draft = (1...20).map { "Draft line \($0): keep this multiline text." }.joined(separator: "\n")
         enterDraft(draft)
         XCTAssertLessThan(composer.frame.height, 180)

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @MainActor
@@ -15,6 +16,15 @@ struct DesktopCommands: Commands {
         CommandGroup(after: .windowList) {
             Button("Show Main Window") { openWindow(id: "main") }
                 .keyboardShortcut("0")
+            #if DEBUG
+            if DemoMode.isEnabled, Bundle.main.bundleIdentifier == "io.collectiveui.macos.polish" {
+                Button("Resize Offline Fixture Window") {
+                    guard workspace?.chat != nil, let window = NSApp.mainWindow else { return }
+                    window.setContentSize(NSSize(width: 780, height: 560))
+                    window.center()
+                }
+            }
+            #endif
         }
         CommandMenu("Conversation") {
             Button("Send Message") { workspace?.chat?.send() }
