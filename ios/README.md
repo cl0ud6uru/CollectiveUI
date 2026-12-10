@@ -261,7 +261,8 @@ Launch arguments (Xcode: **Product → Scheme → Edit Scheme → Run → Argume
 | `--demo-screen <name>` | Show `welcome`, `inbox`, `settings`, `newchat`, `search`, `setup`, `signin` or `liveactivity` |
 | `--demo-sidebar-collapsed` | On iPad, show only the chat column |
 | `--demo-stream-scenario long` | Stream 600 deterministic offline lines over about 120 seconds for scroll regressions; Stop ends the fixture early |
-| `--demo-stream-scenario delayed` | Wait six seconds before visible output for immediate Stop regressions |
+| `--demo-stream-scenario delayed` | Wait six seconds, then produce a short reply |
+| `--demo-stream-scenario await-stop` | Admit the reply and keep the stream open until Stop, so cancellation can be tested before visible output |
 | `--demo-hermes-cancellation` | Show a historical unsupported-file rejection and a synthetic unconfirmed cancellation; `/reset` is rejected and `/status` inspects without submitting the retained draft |
 | `--demo-reset-drafts` | Clear only the fixture session's saved drafts and local stopped-reply markers on launch; omit when checking relaunch persistence |
 
