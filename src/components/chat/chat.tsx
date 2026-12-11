@@ -294,7 +294,11 @@ export function Chat({
       setFailedAdmission(requestAdmission.current);
       let msg = err.message;
       try {
-        msg = JSON.parse(err.message).error ?? msg;
+        const detail = JSON.parse(err.message);
+        if (detail.savedConversationId === conversationId && detail.unsavedMessageId === requestAdmission.current?.messageId) {
+          setPersisted(true);
+        }
+        msg = detail.error ?? msg;
       } catch {}
       toast.error(msg || "Something went wrong");
     },
@@ -314,13 +318,12 @@ export function Chat({
   const rejectedDraft = useRef<{ messageId: string; text: string; files: UploadedFile[]; reply?: ReplyContext; mention: string | null } | null>(null);
   useEffect(() => {
     if (!error) return;
-    let body: { unsavedMessageId?: unknown; savedConversationId?: unknown; approvalState?: { messageId?: unknown; parts?: PortalUIMessage["parts"] } } | null = null;
+    let body: { unsavedMessageId?: unknown; approvalState?: { messageId?: unknown; parts?: PortalUIMessage["parts"] } } | null = null;
     try {
       body = JSON.parse(error.message);
     } catch {}
     const last = messages.at(-1);
     if (last?.role === "user" && body?.unsavedMessageId === last.id) {
-      if (body.savedConversationId === conversationId) setPersisted(true);
       rejectedSubmissionId.current = last.id;
       // A literal slash message has already been unescaped in the transcript. Restore the composer input.
       const draft = submittedDraft.current?.messageId === last.id ? submittedDraft.current : null;
@@ -332,7 +335,7 @@ export function Chat({
       setMessages([...messages.slice(0, -1), { ...last, parts: body.approvalState.parts }]);
     } else return;
     clearError();
-  }, [error, messages, setMessages, clearError, conversationId]);
+  }, [error, messages, setMessages, clearError]);
 
   // Restore only after removing the unsaved message. Keep the complete rejected submission
   // alongside any newer text or files the user added while admission was in flight.
