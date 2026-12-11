@@ -1,6 +1,6 @@
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { liveActivities, aiApps, chatgptDeviceLogins, hermesConnections, mcpServers, routines, userTokens, providerConnections, settings } from "@/db/schema";
+import { authFlows, localSecurity, liveActivities, aiApps, chatgptDeviceLogins, hermesConnections, mcpServers, routines, userTokens, providerConnections, settings } from "@/db/schema";
 import { rewrapRemoteHermesSecrets } from "@/lib/remote-hermes/store";
 import { connectionAAD } from "@/lib/hermes-provisioning/config";
 import { AAD, encrypt, needsRewrap, rewrap } from "@/lib/crypto";
@@ -10,6 +10,9 @@ import { providerConnectionAad } from "@/lib/llm/provider-connections";
 import { getSetting } from "@/lib/settings";
 import { rewrapMemberMcpSecrets } from "@/lib/mcp/member-connections";
 import { rewrapBillingSecrets } from "@/lib/billing/secrets";
+import { rewrapWorkflowPayloads } from "@/lib/workflow-rewrap";
+import { rewrapTotp } from "@/lib/auth/factors";
+import { rewrapOfficialPlanSecrets } from "@/lib/hermes-team/official-plan";
 import { carryServicePublications } from "@/lib/bots/service";
 
 /**
@@ -19,6 +22,28 @@ import { carryServicePublications } from "@/lib/bots/service";
  */
 export async function rewrapAllSecrets(): Promise<number> {
   let changed = 0;
+  // Rotate pending enrollments first. Activation also promotes any in-flight proof to the current key.
+  for (const row of await db.select().from(authFlows).where(and(eq(authFlows.purpose, "totp-enroll"),
+    sql`${authFlows.expiresAt} > now()`))) {
+    if (!row.userId) throw new Error("TOTP enrollment is missing its owner");
+    const next = rewrapTotp(row.data.totpEnc, row.userId);
+    if (next) {
+      const moved = await db.update(authFlows).set({
+        data: sql`jsonb_set(${authFlows.data}, '{totpEnc}', to_jsonb(${next}::text), false)`,
+      }).where(and(eq(authFlows.hash, row.hash), sql`${authFlows.data}->>'totpEnc' = ${row.data.totpEnc}`))
+        .returning({ id: authFlows.hash });
+      changed += moved.length;
+    }
+  }
+  for (const row of await db.select().from(localSecurity).where(isNotNull(localSecurity.totpSecretEnc))) {
+    const next = rewrapTotp(row.totpSecretEnc!, row.userId);
+    if (next) {
+      const moved = await db.update(localSecurity).set({ totpSecretEnc: next })
+        .where(and(eq(localSecurity.userId, row.userId), eq(localSecurity.totpSecretEnc, row.totpSecretEnc!)))
+        .returning({ id: localSecurity.userId });
+      changed += moved.length;
+    }
+  }
   changed += await rewrapBillingSecrets();
   for (const row of await db.select().from(liveActivities)) {
     const next = rewrap(row.tokenEnc, `live_activities.token_enc|${row.sessionId}|${row.activityId}`);
@@ -108,7 +133,7 @@ export async function rewrapAllSecrets(): Promise<number> {
   }
 
   // ChatGPT connections are rewrapped under their row lock (refresh tokens must never be written back stale).
-  changed += await rewrapChatGPTSecrets();
+  const chatgpt = await rewrapChatGPTSecrets();
   changed += await rewrapMemberMcpSecrets();
   for (const row of await db.select({ userId: chatgptDeviceLogins.userId, v: chatgptDeviceLogins.deviceAuthEnc }).from(chatgptDeviceLogins)) {
     const next = rewrap(row.v, `${AAD.chatgptDeviceAuth}|${row.userId}`);
@@ -137,5 +162,12 @@ export async function rewrapAllSecrets(): Promise<number> {
     }
   }
 
-  return changed;
+  const official = await rewrapOfficialPlanSecrets();
+  const workflows = await rewrapWorkflowPayloads();
+  const remaining = Object.entries({ ...chatgpt.deferred, ...official.deferred, ...workflows.deferred }).filter(([, count]) => count > 0);
+  if (remaining.length) {
+    const counts = remaining.map(([table, count]) => `${table}: ${count}`).join(", ");
+    throw new Error(`Key rotation is pending (${counts}). Finish or reconcile outstanding official account operations, or let pending sign-ins and native learning handoffs finish or expire. Rerun rotation with both keys before retiring the old key.`);
+  }
+  return changed + chatgpt.changed + official.changed + workflows.changed;
 }

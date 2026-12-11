@@ -6,12 +6,13 @@
  * write of secret_enc happens inside a transaction holding the row lock (SELECT … FOR UPDATE), and refreshes are
  * also single-flighted in process. The re-check inside the lock is what makes the web app and worker safe together.
  */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, gt, inArray } from "drizzle-orm";
 import { db, type DbOrTx } from "@/db";
 import { chatgptCompanionAttempts, chatgptDeviceLogins, personalCodexAccounts, userCredentials, users, type UserCredential } from "@/db/schema";
 import { audit } from "@/lib/audit";
 import { AAD, decrypt, encrypt, needsRewrap } from "@/lib/crypto";
 import { newId } from "@/lib/ids";
+import { openCompanionStates } from "./companion-state";
 import { REFRESH_WINDOW_MS } from "./constants";
 import { ChatGPTNotConnectedError, ChatGPTReauthRequiredError, ChatGPTUnavailableError } from "./errors";
 import { revokeTokens, type TokenSet } from "./oauth";
@@ -335,16 +336,24 @@ export async function saveRateLimits(credentialId: string, rateLimits: Record<st
  * Re-encrypts connection secrets under the primary key. Runs under the row lock like a refresh, so a rotation can
  * never write back an older refresh token.
  */
-export async function rewrapChatGPTSecrets(): Promise<number> {
+export async function rewrapChatGPTSecrets() {
   let changed = 0;
+  let deferred = 0;
   for (const { id } of await db.select({ id: userCredentials.id }).from(userCredentials)) {
-    const did = await db.transaction(async (tx) => {
+    await db.transaction(async (tx) => {
       const [row] = await tx.select().from(userCredentials).where(eq(userCredentials.id, id)).for("update");
-      if (!row || !needsRewrap(row.secretEnc)) return false;
+      if (!row || !needsRewrap(row.secretEnc)) return;
+      // Companion sign-in pins this ciphertext under the same row lock when admitting a replacement.
+      const [attempt] = await tx.select({ id: chatgptCompanionAttempts.id }).from(chatgptCompanionAttempts).where(and(
+        eq(chatgptCompanionAttempts.userId, row.userId), inArray(chatgptCompanionAttempts.state, [...openCompanionStates]),
+        gt(chatgptCompanionAttempts.expiresAt, new Date()))).limit(1);
+      if (attempt) {
+        deferred++;
+        return;
+      }
       await tx.update(userCredentials).set({ secretEnc: sealCredentialSecret(row.id, openCredentialSecret(row)) }).where(eq(userCredentials.id, row.id));
-      return true;
+      changed++;
     });
-    if (did) changed++;
   }
-  return changed;
+  return { changed, deferred: { user_credentials: deferred } };
 }

@@ -25,6 +25,7 @@ import { HERMES_COMMIT } from '@/local-hermes/config';
 import { sealAppSecret } from '@/lib/llm/secrets';
 import { encrypt } from '@/lib/crypto';
 import { LOCAL_ORIGIN } from '@/lib/local-hermes/client';
+import { rewrapWorkflowPayloads } from '@/lib/workflow-rewrap';
 let admin:Principal,alice:Principal,bob:Principal;
 const route:VerifiedTeamModelRoute={id:'app:provider',adapterId:'collective-openai-chat-v1',model:'synthetic-model',billing:'admin',integration:'admin_inference_gateway',credentialHandling:'server_gateway',
  evidence:{id:'synthetic-only',hermesRevision:HERMES_COMMIT,adapterId:'collective-openai-chat-v1',model:'synthetic-model',integration:'admin_inference_gateway',purposes:TEAM_MODEL_PURPOSES,verifiedAt:1,expiresAt:4102444800000}};
@@ -57,6 +58,19 @@ async function capture(grant:Awaited<ReturnType<typeof issueTeamCandidateContext
 async function settle(contextId:string){await db.update(schema.agentRuns).set({status:'succeeded',holder:null}).where(eq(schema.agentRuns.id,'parent'));await db.update(schema.hermesTeamCandidateContexts).set({revokedAt:new Date(),retirementState:'confirmed',nativeStoppedAt:new Date()}).where(eq(schema.hermesTeamCandidateContexts.id,contextId));}
 
 describe('Actual durable native learning handoff and trusted active startup',()=>{
+ it('defers old-key retirement until an immutable learning handoff closes', async ({ onTestFinished }) => {
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const {grant} = await foreground();
+  await capture(grant);
+  const [before] = await db.select().from(schema.hermesTeamLearningHandoffs);
+  vi.stubEnv('ENCRYPTION_KEYS', 'new:fixture-new');
+  vi.stubEnv('ENCRYPTION_PRIMARY_KID', 'new');
+  expect((await rewrapWorkflowPayloads()).deferred.hermes_team_learning_handoffs).toBe(1);
+  expect((await db.select().from(schema.hermesTeamLearningHandoffs))[0]).toEqual(before);
+  await db.update(schema.hermesTeamLearningHandoffs).set({state:'complete'}).where(eq(schema.hermesTeamLearningHandoffs.id,before.id));
+  vi.stubEnv('ENCRYPTION_KEY', '');
+  expect((await rewrapWorkflowPayloads()).deferred.hermes_team_learning_handoffs).toBe(0);
+ });
  it('retires a failed pre-start preparation through exact broker proof before allowing a fresh grant',async()=>{
   const {grant,chat}=await foreground();await settle(grant.contextId);
   await db.insert(schema.agentRuns).values({id:'setup-failed',userId:'alice',botId:'team',conversationId:chat.conversationId,messageId:'setup-failed-message',appId:'provider',status:'running',holder:'foreground-worker',segment:0});

@@ -16,9 +16,10 @@ vi.mock("@/lib/agent/prepare", () => ({ resolveAttachmentsForModel: async (histo
 vi.mock("@/lib/agent/instructions", () => ({ buildInstructionSections: () => [], toModelInstructions: () => "Synthetic group instructions" }));
 vi.mock("@/lib/llm", () => ({ newUsageScope: () => ({ pending: [] }), resolveModel: async () => ({ model: f.model, capabilities: { instructionStyle: "legacy" } }), userFacingMessage: () => null }));
 vi.mock("@/lib/crypto", () => ({ toolApprovalSecret: () => "synthetic-secret", sha256Hex: () => "synthetic-hash" }));
-vi.mock("@/lib/chat/store", () => ({ partsToText: (parts: { type: string; text?: string }[]) => parts.filter(p => p.type === "text").map(p => p.text).join(""), insertMessage: vi.fn(), setCurrentLeaf: vi.fn() }));
+vi.mock("@/lib/chat/store", () => ({ messageText: (parts: { type: string; text?: string }[]) => parts.filter(p => p.type === "text").map(p => p.text).join(""), insertMessage: vi.fn(), setCurrentLeaf: vi.fn() }));
 vi.mock("@/lib/delegation/receipts", () => ({ receiveGroupResults: vi.fn() }));
 import { runGroupTurn } from "@/lib/agent/group";
+import { newestNativeAttachments } from "@/lib/llm/providers/hermes/model";
 const base = () => ({
   principal: { user: { id: "alice", name: "Alice", prefs: {} } },
   conversation: { id: "synthetic-group", userId: "alice", isGroup: true },
@@ -49,6 +50,28 @@ describe("real group orchestration with synthetic models", () => {
     expect(f.observed).toEqual([["researcher"], ["writer"]]); expect([...f.active]).toEqual([]);
     expect(chunks.flatMap(chunk => chunk.type === "data-speaker" && "data" in chunk ? [chunk.data] : [])).toMatchObject([{ botId: "researcher" }, { botId: "writer" }]);
     expect(f.close).toHaveBeenCalledTimes(2);
+  });
+  it("delivers an original PDF to the Hermes speaker under the default context budget", async () => {
+    const original = Buffer.alloc(64 * 1024, 37).toString("base64");
+    const fixture = base();
+    let received: ReturnType<typeof newestNativeAttachments> = [];
+    f.model = new MockLanguageModelV4({ doStream: async ({ prompt }) => {
+      received = newestNativeAttachments(prompt);
+      return { stream: convertArrayToReadableStream([...text("reply", "Read the document"), finishPart("stop")]) };
+    } });
+    const [speaker] = fixture.members;
+    const stream = await runGroupTurn({ ...fixture,
+      members: [{ ...speaker, app: { ...speaker.app, provider: "hermes" } }],
+      history: [{ id: "question", role: "user", parts: [{ type: "file", filename: "report.pdf",
+        mediaType: "application/pdf", url: `data:application/pdf;base64,${original}` }] }],
+    } as Parameters<typeof runGroupTurn>[0]);
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      expect(value.type).not.toBe("data-bot-error");
+    }
+    expect(received).toEqual([{ name: "report.pdf", mediaType: "application/pdf", contentBase64: original }]);
   });
   it("keeps arbitrary outer group failures out of user-visible chunks",async()=>{
     model([[...text("one","Fixture answer"),finishPart("stop")]]);

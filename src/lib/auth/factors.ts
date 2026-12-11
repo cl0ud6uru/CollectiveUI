@@ -1,5 +1,5 @@
 import { generateSecret, generateURI, verify } from "otplib";
-import { decrypt, encrypt, keyring, randomToken, sha256Hex } from "@/lib/crypto";
+import { decrypt, encrypt, keyring, needsRewrap, randomToken, sha256Hex } from "@/lib/crypto";
 
 export const SECURITY_ERROR = "Unable to verify. Start again and check your credentials, or try again later.";
 export class SecurityError extends Error { constructor() { super(SECURITY_ERROR); } }
@@ -31,6 +31,9 @@ export function openTotp(ciphertext: string, userId: string) {
   requireTotpKey();
   if (!ciphertext.startsWith("v2.")) throw new SecurityError();
   return decrypt(ciphertext, aad(userId));
+}
+export function rewrapTotp(ciphertext: string, userId: string) {
+  return needsRewrap(ciphertext) ? sealTotp(openTotp(ciphertext, userId), userId) : null;
 }
 export function createTotp(userId: string, username: string) {
   const secret = generateSecret();

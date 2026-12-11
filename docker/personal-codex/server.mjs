@@ -90,20 +90,17 @@ async function readTokenFromFd(fd) {
   return parseTokenPayload(await readBounded(stream, TOKEN_LIMIT));
 }
 
-function exchangeTokenRequest(body) {
-  return new Promise((resolve, reject) => {
-    const socket = connect(TOKEN_SOCKET);
-    let replied = false;
-    socket.setTimeout(8000, () => socket.destroy(new Error('SIWC control request timed out')));
-    socket.once('error', reject);
-    socket.once('data', data => {
-      replied = data.toString() === 'ok';
-      socket.destroy();
-      replied ? resolve() : reject(new Error('SIWC control request rejected'));
-    });
-    socket.once('connect', () => socket.end(body));
-    socket.once('close', () => { if (!replied) reject(new Error('SIWC control socket closed without acknowledgement')); });
-  });
+async function exchangeTokenRequest(body) {
+  const socket = connect(TOKEN_SOCKET);
+  socket.setTimeout(8000, () => socket.destroy(new Error('SIWC control request timed out')));
+  try {
+    socket.end(body);
+    // The supervisor ends the stream after its acknowledgement. A short reply
+    // can still arrive in separate reads on a Unix stream socket.
+    if (await readBounded(socket, 2) !== 'ok') throw new Error('SIWC control request rejected');
+  } finally {
+    socket.destroy();
+  }
 }
 
 const argv = process.argv.slice(2);

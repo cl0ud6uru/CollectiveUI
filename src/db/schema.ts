@@ -973,7 +973,10 @@ export const skills = pgTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [uniqueIndex("skills_owner_slug_idx").on(t.ownerId, t.slug)],
+  (t) => [
+    uniqueIndex("skills_bot_slug_idx").on(t.botId, t.slug).where(sql`${t.botId} is not null`),
+    uniqueIndex("skills_shared_slug_idx").on(t.ownerId, t.slug).where(sql`${t.botId} is null`),
+  ],
 );
 
 /** Learned procedures are separate from the owner's manually authored skill library. */

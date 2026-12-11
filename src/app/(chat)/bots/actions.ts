@@ -5,7 +5,7 @@ import { codexPolicy } from '@/lib/codex/store';
 
 import { isDockerHermes } from "@/lib/docker-hermes/policy";
 
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { generateText, Output } from "ai";
 import { z } from "zod";
@@ -442,7 +442,7 @@ export async function removeKnowledgeFile(botId: string, attachmentId: string) {
   await getEditableBot(p, botId);
   await db.transaction(async (tx) => {
     const bot = await lockEditableBot(p, botId, tx);
-    await requirePortableEngine(bot.appId, bot.hermesTeam);
+    await requirePortableEngine(bot.appId, bot.hermesTeam, tx);
     if (bot.executionMode === "service") throw new HttpError(400, "Service bots do not support knowledge files.");
     await tx.delete(knowledgeChunks).where(and(eq(knowledgeChunks.botId, botId), eq(knowledgeChunks.attachmentId, attachmentId)));
   });
@@ -463,24 +463,47 @@ const SkillInput = z.object({
   boundaries: z.string().max(5000).optional().nullable(),
 });
 
+// Bot editors may maintain bot-specific procedures. Shared-library entries belong to their author.
+async function editableSkill(tx: Tx, actor: Awaited<ReturnType<typeof requirePrincipal>>, id: string) {
+  const [skill] = await tx.select().from(skills).where(and(eq(skills.id, id),
+    or(eq(skills.ownerId, actor.user.id), actor.isAdmin ? isNotNull(skills.botId) : undefined)));
+  return skill;
+}
+
+async function lockSkillBot(tx: Tx, actor: Awaited<ReturnType<typeof requirePrincipal>>, botId: string) {
+  const bot = await lockEditableBot(actor, botId, tx);
+  await requirePortableEngine(bot.appId, bot.hermesTeam, tx);
+  if (bot.executionMode === "service") throw new HttpError(400, "Service bots do not support editable skills.");
+  return bot;
+}
+
 export async function saveSkill(raw: z.infer<typeof SkillInput>) {
   const p = await requirePrincipal();
   const input = SkillInput.parse(raw);
-  if (input.botId) await getEditableBot(p, input.botId);
-  const slug = slugify(input.name) || "skill";
   await db.transaction(async (tx) => {
-    const [existing] = input.id ? await tx.select().from(skills).where(and(eq(skills.id, input.id), eq(skills.ownerId, p.user.id))) : [];
+    const existing = input.id ? await editableSkill(tx, p, input.id) : undefined;
     if (input.id && !existing) throw new HttpError(404, "Skill not found");
+    const slug = existing?.name === input.name ? existing.slug : slugify(input.name) || "skill";
+    let ownerId = p.user.id;
     for (const id of [...new Set([existing?.botId, input.botId].filter((x): x is string => !!x))].sort()) {
-      const bot = await lockEditableBot(p, id, tx);
-      await requirePortableEngine(bot.appId, bot.hermesTeam);
-      if (bot.executionMode === "service") throw new HttpError(400, "Service bots do not support editable skills.");
+      const bot = await lockSkillBot(tx, p, id);
+      if (bot.id === input.botId) ownerId = bot.ownerId;
     }
-    if (existing) await tx.update(skills).set({ ...input, slug, version: existing.version + 1, updatedAt: new Date() }).where(eq(skills.id, existing.id));
-    else {
-      await tx.insert(skills).values({ ...input, ownerId: p.user.id, slug });
-      if (input.botId) await tx.insert(botTools).values({ botId: input.botId, toolKey: "skills", approval: "auto" }).onConflictDoNothing();
+    if (existing) {
+      if (existing.ownerId !== ownerId) throw new HttpError(403, "A skill can only move between its owner's bots and library.");
+      const updated = await tx.update(skills).set({ ...input, slug, version: existing.version + 1, updatedAt: new Date() })
+        .where(and(eq(skills.id, existing.id), eq(skills.version, existing.version))).returning({ id: skills.id });
+      if (!updated.length) throw new HttpError(409, "This skill changed. Reopen it before saving.");
+    } else {
+      await tx.insert(skills).values({ ...input, ownerId, slug });
     }
+    if (input.botId && input.botId !== existing?.botId)
+      await tx.insert(botTools).values({ botId: input.botId, toolKey: "skills", approval: "auto" }).onConflictDoNothing();
+  }).catch((err: unknown) => {
+    const pg = ((err as { cause?: unknown })?.cause ?? err) as { code?: string; constraint?: string };
+    if (pg?.code === "23505" && (pg.constraint === "skills_bot_slug_idx" || pg.constraint === "skills_shared_slug_idx"))
+      throw new HttpError(409, "A skill with that command already exists here. Choose a different name.");
+    throw err;
   });
   revalidatePath("/bots", "layout");
 }
@@ -488,14 +511,11 @@ export async function saveSkill(raw: z.infer<typeof SkillInput>) {
 export async function deleteSkill(id: string) {
   const p = await requirePrincipal();
   await db.transaction(async (tx) => {
-    const [skill] = await tx.select().from(skills).where(and(eq(skills.id, id), eq(skills.ownerId, p.user.id)));
+    const skill = await editableSkill(tx, p, id);
     if (!skill) return;
-    if (skill.botId) {
-      const bot = await lockEditableBot(p, skill.botId, tx);
-      await requirePortableEngine(bot.appId, bot.hermesTeam);
-      if (bot.executionMode === "service") throw new HttpError(400, "Service bots do not support editable skills.");
-    }
-    await tx.delete(skills).where(and(eq(skills.id, id), eq(skills.ownerId, p.user.id)));
+    if (skill.botId) await lockSkillBot(tx, p, skill.botId);
+    const removed = await tx.delete(skills).where(and(eq(skills.id, id), eq(skills.version, skill.version))).returning({ id: skills.id });
+    if (!removed.length) throw new HttpError(409, "This skill changed. Reopen it before deleting.");
   });
   revalidatePath("/bots", "layout");
 }
@@ -645,6 +665,23 @@ async function snapshotBot(botId: string, routineOwnerId: string): Promise<BotTe
   };
 }
 
+// Published templates can predate per-bot slug uniqueness. Preserve every procedure and existing command.
+function portableSkills(skills: BotTemplateSnapshot["skills"]) {
+  const reserved = new Set(skills.map(skill => skill.slug));
+  const used = new Set<string>();
+  return skills.map(skill => {
+    let slug = skill.slug;
+    if (used.has(slug)) {
+      let suffix = 2;
+      while (reserved.has(`${slug}-${suffix}`)) suffix++;
+      slug = `${slug}-${suffix}`;
+      reserved.add(slug);
+    }
+    used.add(slug);
+    return { ...skill, slug };
+  });
+}
+
 /** Create a private bot for the current user from a snapshot. Routines arrive paused so nothing double-fires. */
 async function createBotFromSnapshot(snap: BotTemplateSnapshot, opts: { name: string; preferredAppId?: string | null; delegateIds?: string[] }) {
   const p = await assertCanCreate();
@@ -679,8 +716,7 @@ async function createBotFromSnapshot(snap: BotTemplateSnapshot, opts: { name: st
     if (snap.skills.length) {
       await tx
         .insert(skills)
-        .values(snap.skills.map((k) => ({ ...k, ownerId: p.user.id, botId: bot.id })))
-        .onConflictDoNothing();
+        .values(portableSkills(snap.skills).map((k) => ({ ...k, ownerId: p.user.id, botId: bot.id })));
     }
     for (const r of snap.routines) {
       await tx.insert(routines).values({

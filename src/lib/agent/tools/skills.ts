@@ -17,11 +17,14 @@ export async function learnedSkillsForTurn(ctx: AgentCtx): Promise<Skill[]> {
 
 /** Skills visible to a bot: the bot's own skills plus the bot owner's shared skills. */
 export async function skillsForBot(botId: string, ownerId: string, q: DbOrTx = db): Promise<Skill[]> {
-  return q
+  const rows = await q
     .select()
     .from(skills)
     .where(and(eq(skills.ownerId, ownerId), or(eq(skills.botId, botId), isNull(skills.botId))))
     .orderBy(skills.name);
+  // An explicit bot skill overrides the owner's general procedure for the same slash command.
+  const localSlugs = new Set(rows.filter(skill => skill.botId === botId).map(skill => skill.slug));
+  return rows.filter(skill => skill.botId !== null || !localSlugs.has(skill.slug));
 }
 
 /** Rebuild the allowed catalog from current company, bot and personal learning gates. */

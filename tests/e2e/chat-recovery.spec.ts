@@ -235,3 +235,147 @@ test('first-message rejection preserves newer text and an upload already in flig
     'sample.txt', 'newer.txt', 'Original draft\n\nNewer draft',
   ]);
 });
+
+for (const empty of [false, true]) {
+  test(`retry after a disconnected ${empty ? 'first' : 'saved'} send preserves the request and next draft`, async ({ page }) => {
+    await open(page, empty ? '?empty' : '');
+    await configure(page, { send: 'accept' });
+    if (empty) await page.route('**/api/chat/synthetic-group', route => route.fulfill({ status: 404, json: { error: 'Not found' } }));
+    const posted: unknown[] = [];
+    await page.route('**/api/chat', route => {
+      posted.push(route.request().postDataJSON());
+      return posted.length === 1 ? route.abort('internetdisconnected') : route.continue();
+    });
+    await upload(page, 'kept.txt');
+    await input(page).fill('Original prompt');
+    await input(page).press('Enter');
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible();
+    await input(page).fill('Next draft');
+    await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeDisabled();
+    await retry.click();
+    await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+    expect(posted).toHaveLength(2);
+    expect(posted[1]).toEqual(posted[0]);
+    await expect(input(page)).toHaveValue('Next draft');
+    await expect(input(page)).toBeEnabled();
+  });
+}
+
+test('retry after losing an accepted response loads its saved answer without another POST', async ({ page }) => {
+  await open(page);
+  await configure(page, { send: 'accept' });
+  await page.route('**/api/chat', async route => {
+    await route.fetch();
+    await route.abort('connectionreset');
+  });
+  await input(page).fill('Already admitted');
+  await input(page).press('Enter');
+  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await expect(retry).toBeVisible();
+  await input(page).fill('Unsent follow-up');
+  await retry.click();
+  await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  expect((await state(page)).requests).toHaveLength(1);
+  await expect(input(page)).toHaveValue('Unsent follow-up');
+});
+
+test('an expired native approval shows its saved denial after a rejected continuation', async ({ page }) => {
+  await open(page, '?approval');
+  let attempts = 0;
+  const reason = 'This reply exhausted its deadline or model-step budget. Start a new request to continue.';
+  await page.route('**/api/chat', async route => {
+    const sent = route.request().postDataJSON().message;
+    attempts++;
+    await route.fulfill({ status: 409, json: { error: reason, approvalState: {
+      messageId: sent.id,
+      parts: [...sent.parts.map((part: Record<string, unknown>) => ({ ...part, state: 'output-denied',
+        approval: { id: 'fixture-approval', approved: false, reason } })), { type: 'data-run-error', data: { message: reason } }],
+    } } });
+  });
+  await page.getByRole('button', { name: 'Allow once', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Allow once', exact: true })).toHaveCount(0);
+  await expect(page.locator("p").filter({ hasText: reason }).first()).toBeVisible();
+  await expect(input(page)).toBeEnabled();
+  expect(attempts).toBe(1);
+});
+
+test('a saved group prompt can recover after the original request settles', async ({ page }) => {
+  await open(page, '?group');
+  let prompt: { id: string; role: string; parts: unknown[] };
+  const requests: { message: typeof prompt; recoverGroupReply?: boolean }[] = [];
+  await page.route('**/api/chat/synthetic-group', route => route.fulfill({ json: {
+    initialRows: [{ id: prompt.id, parentId: null, createdAt: 1, feedback: null, message: prompt }],
+    initialLeafId: prompt.id, run: null, resume: false,
+  } }));
+  await configure(page, { send: 'accept' });
+  await page.route('**/api/chat', async route => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    if (requests.length === 1) { prompt = body.message; await route.abort('connectionreset'); return; }
+    if (requests.length === 2) {
+      await route.fulfill({ status: 409, json: { error: 'The group reply is still in progress. Retry to check again.' } });
+      return;
+    }
+    await route.continue();
+  });
+  await input(page).fill('Recover my group reply');
+  await input(page).press('Enter');
+  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await expect(retry).toBeVisible();
+  await input(page).fill('Next draft');
+  await retry.click();
+  await expect(page.getByRole('alert')).toContainText('still in progress');
+  await retry.click();
+  await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+  expect(requests.map(body => body.message.id)).toEqual([prompt!.id, prompt!.id, prompt!.id]);
+  expect(requests.map(body => body.recoverGroupReply)).toEqual([undefined, true, true]);
+  await expect(page.getByText('Recover my group reply', { exact: true })).toHaveCount(1);
+  await expect(input(page)).toHaveValue('Next draft');
+});
+
+test('search changes after a rejected first prompt update the saved conversation', async ({ page }) => {
+  const patches: unknown[] = [];
+  const lookups: string[] = [];
+  await page.route('**/api/chat/native-search*', async route => {
+    if (route.request().method() === 'PATCH') patches.push(route.request().postDataJSON());
+    else lookups.push(new URL(route.request().url()).search);
+    await route.fulfill({ json: { mode: 'auto', reason: null, maxCalls: 2 } });
+  });
+  await open(page, '?empty');
+  await page.route('**/api/chat', async route => {
+    const body = route.request().postDataJSON();
+    await route.fulfill({ status: 429, json: { error: 'Concurrent run limit reached.',
+      unsavedMessageId: body.message.id, savedConversationId: body.conversationId } });
+  });
+  await input(page).fill('First prompt');
+  await input(page).press('Enter');
+  await expect.poll(() => lookups).toContain('?conversationId=synthetic-group');
+  await expect(input(page)).toHaveValue('First prompt');
+  await page.getByRole('button', { name: 'Tools', exact: true }).click();
+  await page.getByLabel('OpenAI native search', { exact: true }).selectOption('off');
+  await expect.poll(() => patches).toEqual([{ conversationId: 'synthetic-group', mode: 'off' }]);
+});
+
+for (const finished of [false, true]) {
+  test(`reopening an unanswered group prompt ${finished ? 'loads its late answer' : 'waits for manual recovery'}`, async ({ page }) => {
+    await open(page, '?group&unanswered' + (finished ? '&finished' : ''));
+    await configure(page, { send: 'accept' });
+    const recover = page.getByRole('button', { name: 'Recover group reply' });
+    await expect(recover).toBeEnabled();
+    expect((await state(page)).requests).toHaveLength(0);
+    await expect(page.getByText(/Retrying may repeat tool actions/)).toBeVisible();
+    await recover.click();
+    await expect(recover).toHaveCount(0);
+    if (finished) {
+      expect((await state(page)).requests).toHaveLength(0);
+      await expect(page.getByText('Writer', { exact: true }).first()).toBeVisible();
+    } else {
+      await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+      const { requests } = await state(page);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({ recoverGroupReply: true, message: { id: 'source-question' } });
+    }
+  });
+}

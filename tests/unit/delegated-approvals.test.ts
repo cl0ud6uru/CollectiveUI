@@ -25,7 +25,9 @@ import { newUsageScope } from "@/lib/llm";
 import { upsertMessage } from "@/lib/chat/store";
 import { startAsyncDelegation, suspendForTasks, reconcileAsyncTasks } from "@/lib/delegation/async";
 import { answerTaskApproval, pendingTaskApprovals } from "@/lib/delegation/approvals";
-import { getRun } from "@/lib/runs/state";
+import { getRun, requestCancelTx } from "@/lib/runs/state";
+import { expireWaitingApprovals } from "@/lib/runs/sweeper";
+import type { ResumeState } from "@/lib/runs/types";
 import { executeRun } from "@/lib/runs/execute";
 import { continueRun, stopRuns } from "@/lib/runs/store";
 import { rebuildMessage, replayFilter } from "@/lib/runs/replay";
@@ -60,7 +62,7 @@ beforeEach(async()=>{
   fixture.write.mockReset();fixture.write.mockImplementation(async (_ref: string, input: {contentB64:string}) => ({created:true,bytes:Buffer.from(input.contentB64,"base64").length}));fixture.exec.mockReset();fixture.exec.mockResolvedValue({t:"exit",code:0,reason:"exited",ms:1,dropped:0});fixture.enqueue.mockClear();fixture.afterSaved.mockReset();fixture.afterSaved.mockResolvedValue(undefined);fixture.lock.mockReset();fixture.lock.mockResolvedValue(undefined);scripted();
 });
 afterAll(async()=>{await fixture.client!.close();vi.unstubAllEnvs();});
-async function paused(parts?:LanguageModelV4StreamPart[]) {
+async function paused(parts?:LanguageModelV4StreamPart[], expected: "waiting" | "failed" = "waiting") {
   const [app]=await db.select().from(schema.aiApps).where(eq(schema.aiApps.id,"model")); const [bot]=await db.select().from(schema.bots).where(eq(schema.bots.id,"queen"));
   const [parent]=await db.insert(schema.agentRuns).values({id:"parent",userId:"owner",conversationId:"origin",messageId:"parent-message",botId:"queen",appId:"model",status:"running",holder:"fixture-worker"}).returning();
   const native={deadlineAt:Date.now()+60_000,sessionVersion:0,stepsUsed:1,maxSteps:20,taskIds:[] as string[]};
@@ -70,7 +72,7 @@ async function paused(parts?:LanguageModelV4StreamPart[]) {
   await suspendForTasks(parent,"fixture-worker",native,[]);
   const [task]=await db.select().from(schema.delegatedTasks).where(eq(schema.delegatedTasks.id,receipt.taskId));
   scripted(parts);await executeRun(task.childRunId!);
-  expect((await getRun(task.childRunId!))?.status).toBe("waiting");expect(fixture.exec).not.toHaveBeenCalled();
+  expect((await getRun(task.childRunId!))?.status).toBe(expected);expect(fixture.exec).not.toHaveBeenCalled();
   return {task,requests:await pendingTaskApprovals(owner,"origin")};
 }
 describe("durable native workspace approvals with embedded PostgreSQL and real executor/SDK",()=>{
@@ -84,12 +86,12 @@ describe("durable native workspace approvals with embedded PostgreSQL and real e
     scripted(response());await executeRun(request.runId);await executeRun(request.runId);
     expect(fixture.exec).toHaveBeenCalledTimes(1);expect((await getRun(request.runId))?.status).toBe("succeeded");
   });
-  it("rejects the approval produced by the final allowed model step",async()=>{
-    await db.update(schema.bots).set({maxSteps:1}).where(eq(schema.bots.id,"bot"));
-    const {requests}=await paused();const r=requests[0];const native=((await getRun(r.runId))!.resumeState as import("@/lib/runs/types").ResumeState).native!;
-    expect(native.stepsUsed).toBe(native.maxSteps);expect(native.maxSteps).toBe(1);fixture.enqueue.mockClear();
-    await expect(answerTaskApproval(owner,"origin",{runId:r.runId,approvalId:r.part.approval!.id,approved:true})).rejects.toMatchObject({status:409,message:expect.stringMatching(/new request/)});
-    expect((await pendingTaskApprovals(owner,"origin"))[0].part.state).toBe("approval-requested");expect(fixture.enqueue).not.toHaveBeenCalled();
+  it("closes an approval produced by the final allowed model step before anyone can answer it", async () => {
+    await db.update(schema.bots).set({ maxSteps: 1 }).where(eq(schema.bots.id, "bot"));
+    const { task, requests } = await paused(undefined, "failed");
+    expect(requests).toEqual([]);
+    expect(await getRun(task.childRunId!)).toMatchObject({ status: "failed", error: expect.stringMatching(/exhausted/) });
+    expect(fixture.exec).not.toHaveBeenCalled();
   });
   it.each(["deadline", "steps"] as const)("rejects exhausted delegated %s before committing even a partial approval",async kind=>{
     const {requests}=await paused([call("a"),call("b"),finish("tool-calls")]);const r=requests[0];
@@ -97,20 +99,43 @@ describe("durable native workspace approvals with embedded PostgreSQL and real e
     const native={...state.native!,...(kind==="deadline"?{deadlineAt:Date.now()-1}:{stepsUsed:state.native!.maxSteps})};
     await db.update(schema.agentRuns).set({resumeState:{...state,native}}).where(eq(schema.agentRuns.id,r.runId));
     fixture.enqueue.mockClear();
-    const before=(await db.select().from(schema.messages).where(eq(schema.messages.id,run.messageId)))[0].parts;
     await expect(answerTaskApproval(owner,"origin",{runId:r.runId,approvalId:r.part.approval!.id,approved:true})).rejects.toMatchObject({status:409,message:expect.stringMatching(/exhausted/)});
-    expect((await db.select().from(schema.messages).where(eq(schema.messages.id,run.messageId)))[0].parts).toEqual(before);
-    expect((await getRun(r.runId))?.status).toBe("waiting");expect(fixture.enqueue).not.toHaveBeenCalled();expect(fixture.exec).not.toHaveBeenCalled();
+    const parts = (await db.select().from(schema.messages).where(eq(schema.messages.id,run.messageId)))[0].parts as {state?:string}[];
+    expect(parts.filter(part => part.state === "output-denied")).toHaveLength(2);
+    expect((await getRun(r.runId))?.status).toBe("failed");
+    expect(fixture.enqueue.mock.calls.flat()).not.toContainEqual(expect.objectContaining({id:r.runId}));
+    expect(fixture.exec).not.toHaveBeenCalled();
   });
+  it("atomically closes an unanswered and a previously approved call when a partially answered assignment expires", async () => {
+    const { requests: [first, second] } = await paused([call("first"), call("second"), finish("tool-calls")]);
+    await answerTaskApproval(owner, "origin", { runId: first.runId, approvalId: first.part.approval!.id, approved: true });
+    const run = (await getRun(first.runId))!;
+    const native = (run.resumeState as import("@/lib/runs/types").ResumeState).native!;
+    await db.update(schema.agentRuns).set({ resumeState: { native: { ...native, deadlineAt: Date.now() - 1 } } }).where(eq(schema.agentRuns.id, run.id));
+    const answer = () => answerTaskApproval(owner, "origin", { runId: run.id, approvalId: second.part.approval!.id, approved: true });
+    await fixture.client!.exec("ALTER TABLE tool_calls ADD CONSTRAINT reject_expiry_audit CHECK (status <> 'denied') NOT VALID");
+    try { await expect(answer()).rejects.toThrow(); }
+    finally { await fixture.client!.exec("ALTER TABLE tool_calls DROP CONSTRAINT reject_expiry_audit"); }
+    expect((await getRun(run.id))?.status).toBe("waiting");
+    await expect(answer()).rejects.toMatchObject({ status: 409 });
+    const audit = await db.select().from(schema.toolCalls).where(eq(schema.toolCalls.runId, run.id));
+    expect(audit.map(row => row.status).sort()).toEqual(["denied", "error"]);
+    expect((await getRun(run.id))?.status).toBe("failed");
+    expect(fixture.exec).not.toHaveBeenCalled();
+  });
+
   it.each(["deadline", "steps"] as const)("rejects exhausted direct %s before answering or requeueing",async kind=>{
     const [conversation]=await db.select().from(schema.conversations).where(eq(schema.conversations.id,"origin"));
     const native={deadlineAt:kind==="deadline"?Date.now()-1:Date.now()+60_000,sessionVersion:0,stepsUsed:kind==="steps"?2:1,maxSteps:2,taskIds:[]};
     await upsertMessage("origin",{id:"direct-reply",role:"assistant",parts:[{type:"tool-remember",toolCallId:"direct-call",state:"approval-requested",input:{},approval:{id:"direct-approval"}} as never]},null,{});
     await db.insert(schema.agentRuns).values({id:"direct-run",userId:"owner",conversationId:"origin",messageId:"direct-reply",botId:"queen",appId:"model",status:"waiting",resumeState:{native}});
-    const before=(await db.select().from(schema.messages).where(eq(schema.messages.id,"direct-reply")))[0].parts;
-    await expect(continueRun({principal:owner,conversation,messageId:"direct-reply",decisions:new Map([["direct-approval",{approved:true}]])})).rejects.toMatchObject({status:409,message:expect.stringMatching(/exhausted/)});
-    expect((await db.select().from(schema.messages).where(eq(schema.messages.id,"direct-reply")))[0].parts).toEqual(before);
-    expect((await getRun("direct-run"))?.status).toBe("waiting");expect(fixture.enqueue).not.toHaveBeenCalled();
+    await expect(continueRun({principal:owner,conversation,messageId:"direct-reply",decisions:new Map([["direct-approval",{approved:kind === "steps"}]])})).rejects.toMatchObject({status:409,message:expect.stringMatching(/exhausted/)});
+    const stored = (await db.select().from(schema.messages).where(eq(schema.messages.id,"direct-reply")))[0];
+    expect(stored.parts).toContainEqual(expect.objectContaining({state:"output-denied",approval:expect.objectContaining({approved:false})}));
+    expect(await getRun("direct-run")).toMatchObject({status:"failed",resumeState:null});
+    expect(fixture.enqueue).not.toHaveBeenCalled();
+    const { assertHermesIdle } = await import("@/lib/runs/hermes-context");
+    await db.transaction(tx => assertHermesIdle(tx, conversation.id));
   });
   it.each(["approval", "success"] as const)("Stop wins after %s outcome selection and before settlement",async kind=>{
     await db.insert(schema.botTools).values({botId:"queen",toolKey:"workspace",approval:"auto"});
@@ -157,6 +182,23 @@ describe("durable native workspace approvals with embedded PostgreSQL and real e
   });
   it.each(["origin","task"])("cancels paused children when Stop is pressed in %s",async(where)=>{
     const {task}=await paused();await stopRuns(owner,where==="origin"?"origin":task.childConversationId!);await reconcileAsyncTasks();expect((await getRun(task.childRunId!))?.status).toBe("cancelled");expect(fixture.exec).not.toHaveBeenCalled();
+  });
+  it("keeps a parent's Stop when the approval sweeper finds the cancelled child past its deadline", async () => {
+    const { task } = await paused();
+    const child = (await getRun(task.childRunId!))!;
+    const native = (child.resumeState as ResumeState).native!;
+    await db.update(schema.agentRuns).set({ resumeState: { native: { ...native, deadlineAt: 0 } } }).where(eq(schema.agentRuns.id, child.id));
+    await db.transaction(tx => requestCancelTx(tx, task.parentRunId!));
+    await expireWaitingApprovals();
+
+    expect(await getRun(child.id)).toMatchObject({ status: "cancelled", error: null });
+    const [message] = await db.select().from(schema.messages).where(eq(schema.messages.id, child.messageId));
+    expect(message.parts).toContainEqual(expect.objectContaining({ state: "output-denied", approval: expect.objectContaining({ approved: false, reason: "Not answered." }) }));
+    expect(message.parts).not.toContainEqual(expect.objectContaining({ type: "data-run-error" }));
+    const closing = (await readEvents(child.id, child.lastSeq)).map(event => event.chunk);
+    expect(closing).toContainEqual({ type: "tool-output-denied", toolCallId: "command" });
+    expect(closing).not.toContainEqual(expect.objectContaining({ type: "error" }));
+    expect(fixture.exec).not.toHaveBeenCalled();
   });
   it("revokes pending requests when the delegation edge or owner session changes",async()=>{
     const {task,requests}=await paused();await db.delete(schema.botDelegates).where(and(eq(schema.botDelegates.botId,"queen"),eq(schema.botDelegates.delegateBotId,"bot")));

@@ -27,7 +27,7 @@ export type ContextBudget = {
  * per-message framing, which is conservative for ordinary text but cannot promise provider-exact accounting.
  * Images with known inline bytes receive a large fixed allowance; unknown or remote multimodal data is rejected.
  */
-export async function estimateModelContextTokens(messages: ModelMessage[], instructions: unknown, tools?: unknown): Promise<number> {
+export async function estimateModelContextTokens(messages: ModelMessage[], instructions: unknown, tools?: unknown, hermesAttachments = false): Promise<number> {
   let total = estimateText(typeof instructions === "string" ? instructions : stableJson(instructions)) + 512;
   if (tools !== undefined) total += await estimateToolDefinitions(tools) + 512;
   for (const message of messages) {
@@ -37,7 +37,7 @@ export async function estimateModelContextTokens(messages: ModelMessage[], instr
       total += estimateText(message.content);
       continue;
     }
-    for (const part of message.content as unknown[]) total += estimatePart(part);
+    for (const part of message.content as unknown[]) total += estimatePart(part, hermesAttachments && message.role === "user");
   }
   return total;
 }
@@ -45,7 +45,7 @@ export async function estimateModelContextTokens(messages: ModelMessage[], instr
 /** Drops whole oldest user turns; the latest turn and every tool/approval exchange within a turn stay intact. */
 export async function compactModelContext(
   messages: ModelMessage[],
-  options: { inputBudgetTokens: number; instructions: Instructions | undefined; tools?: unknown; omittedTurnsBefore?: number },
+  options: { inputBudgetTokens: number; instructions: Instructions | undefined; tools?: unknown; omittedTurnsBefore?: number; hermesAttachments?: boolean },
 ): Promise<{ messages: ModelMessage[]; omittedTurns: number; notice?: string; instructions: Instructions | undefined; estimatedInputTokens: number }> {
   const turns = splitTurns(messages);
   const omittedTurnsBefore = options.omittedTurnsBefore ?? 0;
@@ -62,7 +62,7 @@ export async function compactModelContext(
   }
   const retained = turns.slice();
   const omittedTurns = () => omittedTurnsBefore + turns.length - retained.length;
-  const cost = async () => estimateModelContextTokens(retained.flat(), buildPrompt(omittedTurns()), options.tools);
+  const cost = async () => estimateModelContextTokens(retained.flat(), buildPrompt(omittedTurns()), options.tools, options.hermesAttachments);
   while (retained.length > 1 && await cost() > options.inputBudgetTokens) retained.shift();
   const estimatedInputTokens = await cost();
   if (estimatedInputTokens > options.inputBudgetTokens) {
@@ -112,7 +112,7 @@ function splitTurns(messages: ModelMessage[]): ModelMessage[][] {
   return turns;
 }
 
-function estimatePart(value: unknown): number {
+function estimatePart(value: unknown, hermesAttachment: boolean): number {
   if (!value || typeof value !== "object") throw new ContextBudgetError("Unknown model content cannot be safely budgeted.");
   const part = value as Record<string, unknown>;
   if (part.type === "text" && typeof part.text === "string") return estimateText(part.text) + estimateMetadata(part) + 8;
@@ -136,6 +136,7 @@ function estimatePart(value: unknown): number {
     if (typeof data === "string" && data.startsWith("data:")) {
       const payload = data.slice(data.indexOf(",") + 1);
       const byteLength = /;base64,/i.test(data) ? Buffer.byteLength(payload, "base64") : estimateText(decodeURIComponent(payload));
+      if (hermesAttachment) return hermesManifestCost(part, byteLength);
       if (part.mediaType.startsWith("image/")) {
         if (byteLength > 8 * 1024 * 1024) throw new ContextBudgetError("Inline images larger than 8 MiB cannot be safely budgeted.");
         return 8_192 + Math.ceil(byteLength / (64 * 1024)) * 256 + estimateMetadata(part);
@@ -143,6 +144,7 @@ function estimatePart(value: unknown): number {
       return estimateText(data) + estimateMetadata(part);
     }
     if (data instanceof Uint8Array) {
+      if (hermesAttachment) return hermesManifestCost(part, data.byteLength);
       if (part.mediaType.startsWith("image/")) {
         if (data.byteLength > 8 * 1024 * 1024) throw new ContextBudgetError("Inline images larger than 8 MiB cannot be safely budgeted.");
         return 8_192 + Math.ceil(data.byteLength / (64 * 1024)) * 256 + estimateMetadata(part);
@@ -157,6 +159,12 @@ function estimatePart(value: unknown): number {
     return estimateText(stableJson(part)) + 32;
   }
   throw new ContextBudgetError("Unknown model content cannot be safely budgeted.");
+}
+
+/** Hermes stages the bytes and includes the name, media type and a generated filesystem path in its prompt. */
+function hermesManifestCost(part: Record<string, unknown>, byteLength: number): number {
+  if (byteLength > 8 * 1024 * 1024) throw new ContextBudgetError("A Hermes attachment exceeds 8 MiB.");
+  return 512 + estimateText(stableJson({ name: part.filename, media_type: part.mediaType })) + estimateMetadata(part);
 }
 
 /** Read the SDK's tagged file union without rewriting the messages sent to the provider. */

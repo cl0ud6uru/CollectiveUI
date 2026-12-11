@@ -27,7 +27,6 @@ Tick items off as they're done.
 - [ ] **Hermes Agent with a real model:** the integration was tested against a real Hermes gateway (v2026.9.24) running on the mock LLM. Try a profile on your real model (Claude through the Claude Subscription DirectSDK plugin, or an API key), with `approvals.mode: manual`, and check tool steps, an approval, a denial and Stop.
 - [ ] **Microsoft 365 connector:** mail, calendar and file search, sending mail, and routine email notifications are untested. They need delegated Graph scopes (`ENTRA_GRAPH_SCOPES`) and admin consent.
 - [ ] **Web search:** needs a SearXNG instance or a Brave API key.
-  - Microsoft retired the Bing Search APIs in 2025, so the **Bing option is probably dead** (see backlog).
 - [ ] **Network egress:** in the sandbox, `fetch_url` got HTTP 403 from the network proxy.
   - Confirm outbound access from the server.
   - Put intranet sites on the fetch allowlist (Admin → Bots & tools), because private IP ranges are blocked unless allowlisted.
@@ -121,7 +120,7 @@ Tick items off as they're done.
 - [ ] Teams notifications for routine results and approvals.
 - [ ] Retention settings; conversation export.
 - [ ] Strict CSP and security headers.
-- [ ] Replace or remove the Bing web search option.
+- [x] Remove the retired Bing web search option.
 
 ### P2: Grok Bot features not built yet
 - [x] Fullscreen voice chat is implemented for Native and Hermes, including native iOS voice. Recorded voice memos remain separate future work; see [voice](docs/voice.md).

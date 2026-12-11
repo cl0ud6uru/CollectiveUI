@@ -32,7 +32,8 @@ beforeAll(async () => {
 beforeEach(async () => {
   fixture.admin.mockReset().mockResolvedValue({ isAdmin: true });
   // PostgreSQL now() stays fixed inside this transaction, including the exact cutoff.
-  await fixture.client!.exec("BEGIN");
+  // Expected calendar dates are ISO UTC dates, regardless of the host timezone.
+  await fixture.client!.exec("BEGIN; SET LOCAL TIME ZONE 'UTC'");
   const result = await fixture.client!.query<{ now: Date }>("select now() as now");
   now = new Date(result.rows[0].now).getTime();
   await db.insert(schema.users).values({ id: "fixture", upn: "fixture@fixture.invalid", name: "Fixture", authSource: "ldap" });

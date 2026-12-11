@@ -10,11 +10,9 @@ on:
 permissions:
   contents: read
 
-# Keep publication serialized so two trusted events cannot race to claim a tag.
 concurrency:
-  # Pull requests are independent; main pushes and release events share one publish queue.
-  group: docker-hub-release-${{ github.event_name == 'pull_request' && github.ref || 'trusted-publication' }}
-  # Superseded PR builds can stop; never interrupt trusted publication.
+  # Only pushes supply "after". Release tags and pull requests each have their own ref.
+  group: docker-hub-release-${{ github.ref }}-${{ github.event.after }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

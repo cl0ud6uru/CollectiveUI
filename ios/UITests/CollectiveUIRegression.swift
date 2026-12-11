@@ -610,7 +610,7 @@ final class CollectiveUIRegression: XCTestCase {
     }
 
     func testStoppingBeforeOutputShowsAnExplicitState() {
-        launch("demo-research", extra: ["--demo-stream-scenario", "delayed"])
+        launch("demo-research", extra: ["--demo-stream-scenario", "await-stop"])
         enterDraft("Offline immediate cancellation regression")
         tap(app.buttons["Send"])
         XCTAssertTrue(app.buttons["Stop"].waitForExistence(timeout: 10))

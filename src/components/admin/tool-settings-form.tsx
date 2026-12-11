@@ -13,7 +13,7 @@ type Initial = {
   disabledTools: string[];
   enforcedApproval: string[];
   fetchAllowlist: string[];
-  webSearch: { provider: "none" | "searxng" | "brave" | "bing"; url?: string; hasKey: boolean };
+  webSearch: { provider: "none" | "searxng" | "brave"; url?: string; hasKey: boolean };
   nativeSearch?: NativeSearchSettings;
   maxStepsCap: number;
   botCreation: "everyone" | "groups" | "admins";
@@ -27,11 +27,13 @@ type Initial = {
 
 export function ToolSettingsForm({
   initial,
+  retiredBing,
   tools,
   utilityApps,
   embeddingApps,
 }: {
   initial: Initial;
+  retiredBing?: boolean;
   tools: { key: string; label: string }[];
   /** Apps that may be used for background work (company credentials only). */
   utilityApps: { id: string; name: string }[];
@@ -95,12 +97,12 @@ export function ToolSettingsForm({
 
       <Card className="space-y-4">
         <h2 className="font-medium">Web search</h2>
+        {retiredBing && <p className="text-sm text-muted">Microsoft retired the configured Bing Search API. Select Brave Search or SearXNG to restore web search.</p>}
         <Field label="Provider">
           <Select aria-label="Web search provider" value={s.webSearch.provider} onChange={(e) => setS({ ...s, webSearch: { ...s.webSearch, provider: e.target.value as Initial["webSearch"]["provider"] } })}>
             <option value="none">Disabled</option>
             <option value="searxng">SearXNG (self-hosted)</option>
             <option value="brave">Brave Search API</option>
-            <option value="bing">Bing Web Search API</option>
           </Select>
         </Field>
         {s.webSearch.provider === "searxng" && (
@@ -108,8 +110,8 @@ export function ToolSettingsForm({
             <Input value={s.webSearch.url ?? ""} onChange={(e) => setS({ ...s, webSearch: { ...s.webSearch, url: e.target.value } })} placeholder="http://searxng:8080" />
           </Field>
         )}
-        {(s.webSearch.provider === "brave" || s.webSearch.provider === "bing") && (
-          <Field label="API key" hint={s.webSearch.hasKey ? "A key is stored; leave blank to keep it." : undefined}>
+        {s.webSearch.provider === "brave" && (
+          <Field label="API key" hint={initial.webSearch.hasKey ? "A key is stored; leave blank to keep it." : "Enter a Brave Search API key."}>
             <Input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="off" />
           </Field>
         )}
@@ -172,7 +174,7 @@ export function ToolSettingsForm({
                 disabledTools: s.disabledTools,
                 enforcedApproval: lines(enforced),
                 fetchAllowlist: lines(allow),
-                webSearch: { provider: s.webSearch.provider, url: s.webSearch.url, apiKey: apiKey || undefined },
+                webSearch: { provider: s.webSearch.provider, url: s.webSearch.url, apiKey: s.webSearch.provider === "brave" ? apiKey : undefined },
                 nativeSearch: { ...native, allowedDomains: lines(domains) },
                 maxStepsCap: s.maxStepsCap,
                 botCreation: s.botCreation,
@@ -183,6 +185,7 @@ export function ToolSettingsForm({
                 learningMaintenanceEnabled: s.learningMaintenanceEnabled !== false,
                 learningConsolidationEnabled: s.learningConsolidationEnabled === true,
               });
+              setApiKey(current => current === apiKey ? "" : current);
               toast.success("Saved");
               router.refresh();
             } catch (err) {

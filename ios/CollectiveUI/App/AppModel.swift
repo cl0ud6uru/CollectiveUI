@@ -144,6 +144,10 @@ final class AppModel {
         return shell?.inboxUnread ?? 0
     }
 
+    func canMarkInboxRead(visibleItems: [InboxItem], earlierUnread: Bool? = nil) -> Bool {
+        (earlierUnread ?? (inboxUnread > 0)) || visibleItems.contains { !$0.read }
+    }
+
     /// Client without a token, for the public endpoints used before sign-in.
     private func publicClient(_ url: URL) -> APIClient {
         return APIClient(baseURL: url, session: sessionOverride)

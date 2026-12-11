@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import ImageIO
 import UniformTypeIdentifiers
 import CollectiveKit
 
@@ -156,6 +157,7 @@ final class ChatModel {
     }
     private(set) var isCheckingMessageStatus = false
     private var confirmedMissingSubmission = false
+    private var unansweredGroupPrompt: UIMessage?
     @ObservationIgnored private var snapshotRequest = UUID()
     @ObservationIgnored private var submittedApproval = false
 
@@ -286,7 +288,17 @@ final class ChatModel {
     }
 
     var canRetryOriginalMessage: Bool {
-        sessionClient != nil && conversationState.persistenceIssue == nil && needsMessageStatusCheck && confirmedMissingSubmission && pendingDraft != nil && !isGroup && !isCheckingMessageStatus && !isStreaming && !isExecutingCommand && !isReadOnly && !isUnavailable
+        let canRetryMissing = needsMessageStatusCheck && confirmedMissingSubmission && pendingDraft != nil
+        return sessionClient != nil && conversationState.persistenceIssue == nil && (canRetryMissing || hasUnansweredGroupPrompt) && !isCheckingMessageStatus && !isStreaming && !isExecutingCommand && !isLoading && !isReadOnly && !isUnavailable
+    }
+
+    var hasUnansweredGroupPrompt: Bool {
+        guard let prompt = unansweredGroupPrompt else { return false }
+        return pendingDraft == nil || pendingDraft?.messageId == prompt.id
+    }
+
+    var retryOriginalMessageTitle: String {
+        hasUnansweredGroupPrompt ? String(localized: "Retry group reply") : String(localized: "Retry original message")
     }
 
     var showsTypingIndicator: Bool {
@@ -471,7 +483,8 @@ final class ChatModel {
         }
     }
 
-    private func apply(_ snapshot: ConversationSnapshot) {
+    private func apply(_ incoming: ConversationSnapshot) {
+        var snapshot = incoming
         loadError = nil
         isNew = false
         conversationState.isEstablished = true
@@ -491,6 +504,15 @@ final class ChatModel {
             ? "Hermes Team Bots are available in the web app. Use it for private chat, Admin mode and reviewing team updates."
             : snapshot.unavailableReason
         guard !isStreaming else { return }
+        unansweredGroupPrompt = nil
+        if isGroup, !snapshot.resume, snapshot.run == nil, let leaf = snapshot.initialLeafId,
+           let prompt = snapshot.initialRows.first(where: { $0.id == leaf && $0.message.role == .user }) {
+            if let reply = snapshot.initialRows.last(where: { $0.parentId == leaf && $0.message.role == .assistant }) {
+                snapshot.initialLeafId = reply.id
+            } else if !conversationState.stoppedReplies.contains(where: { $0.parentId == leaf }) {
+                unansweredGroupPrompt = prompt.message
+            }
+        }
         let isFirstTranscript = messages.isEmpty
         messages = conversationState.reconcileStoppedReplies(in: snapshot.displayedThread())
         hasDetachedReply = snapshot.resume && !conversationState.preventsResume(in: messages)
@@ -679,18 +701,36 @@ final class ChatModel {
     }
 
     func retryOriginalMessage() {
-        guard canRetryOriginalMessage, var pending = pendingDraft, let api = sessionClient else { return }
+        guard canRetryOriginalMessage else { return }
+        if hasUnansweredGroupPrompt, let promptId = unansweredGroupPrompt?.id {
+            Task {
+                // Another client may already have saved the answer. A fresh snapshot also
+                // verifies the selected branch before the server checks its recovery lease.
+                await checkMessageStatus()
+                guard isActive, canRetryOriginalMessage, let prompt = unansweredGroupPrompt, prompt.id == promptId else { return }
+                let pending = pendingDraft ?? PendingChatSubmission(messageId: prompt.id, text: "", attachments: [],
+                    body: .object(["conversationId": .string(conversationId), "message": prompt.toJSON()]))
+                retrySubmission(pending, recoverGroupReply: true)
+            }
+        } else if let pending = pendingDraft {
+            retrySubmission(pending, recoverGroupReply: false)
+        }
+    }
+
+    private func retrySubmission(_ original: PendingChatSubmission, recoverGroupReply: Bool) {
+        guard let api = sessionClient, var body = original.body.objectValue else { return }
+        var pending = original
+        if recoverGroupReply { body["recoverGroupReply"] = .bool(true) }
         pending.wasRetried = true
         pendingDraft = pending
         guard conversationState.flush() else { return }
-        confirmedMissingSubmission = false
         inlineError = nil
         if !messages.contains(where: { $0.id == pending.messageId }),
            let raw = pending.body["message"], let data = try? JSONEncoder().encode(raw),
            let message = try? JSONDecoder().decode(UIMessage.self, from: data) {
             messages.append(message)
         }
-        startStream(api.streamChat(body: pending.body), reducer: UIMessageStreamReducer(messageId: IDGenerator.make()), existingMessageId: nil)
+        startStream(api.streamChat(body: .object(body)), reducer: UIMessageStreamReducer(messageId: IDGenerator.make()), existingMessageId: nil)
     }
 
     func stop() {
@@ -823,6 +863,7 @@ final class ChatModel {
         isLoading = false
         needsMessageStatusCheck = true
         confirmedMissingSubmission = false
+        unansweredGroupPrompt = nil
         conversationState.flush()
         stopRequestedFor = nil
         isStopping = false
@@ -937,6 +978,7 @@ final class ChatModel {
         isCheckingMessageStatus = true
         needsMessageStatusCheck = true
         confirmedMissingSubmission = false
+        unansweredGroupPrompt = nil
         defer {
             isCheckingMessageStatus = false
             conversationState.flush()
@@ -1011,6 +1053,10 @@ final class ChatModel {
 
     func addAttachment(data: Data, filename: String, mediaType: String) {
         guard let api = sessionClient else { return }
+        guard data.count <= Multipart.maximumFileBytes else {
+            app.showBanner(AttachmentSizeError.tooLarge.localizedDescription, isError: true)
+            return
+        }
         let attachment = ComposerAttachment(
             id: UUID(),
             filename: filename,
@@ -1038,18 +1084,31 @@ final class ChatModel {
     }
 
     func importFile(at url: URL) {
+        guard let api = sessionClient else { return }
+        let id = UUID()
+        let mediaType = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        attachments.append(ComposerAttachment(id: id, filename: url.lastPathComponent, mediaType: mediaType,
+            progress: 0, uploaded: nil, errorText: nil, previewData: nil))
         let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                url.stopAccessingSecurityScopedResource()
+        Task {
+            do {
+                let (body, preview) = try await Task.detached(priority: .userInitiated) {
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let body = try Multipart.prepare(fileAt: url, mimeType: mediaType)
+                    let preview = mediaType.hasPrefix("image/") ? attachmentThumbnail(at: url) : nil
+                    return (body, preview)
+                }.value
+                defer { body.remove() }
+                guard sessionClient === api, let index = attachments.firstIndex(where: { $0.id == id }) else { return }
+                attachments[index].previewData = preview
+                let file = try await api.upload(prepared: body) { fraction in
+                    Task { @MainActor in self.updateProgress(id, fraction: fraction) }
+                }
+                finishUpload(id, file: file, errorText: nil)
+            } catch {
+                guard sessionClient === api else { return }
+                finishUpload(id, file: nil, errorText: error.localizedDescription)
             }
-        }
-        do {
-            let data = try Data(contentsOf: url)
-            let mediaType = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            addAttachment(data: data, filename: url.lastPathComponent, mediaType: mediaType)
-        } catch {
-            app.showBanner("Couldn't read \(url.lastPathComponent): \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -1068,4 +1127,19 @@ final class ChatModel {
         attachments[index].errorText = errorText
         attachments[index].progress = 1
     }
+}
+
+/// Persist only the composer-sized preview alongside the draft.
+private func attachmentThumbnail(at url: URL) -> Data? {
+    let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 160,
+          ] as CFDictionary) else { return nil }
+    let bytes = NSMutableData()
+    guard let target = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(target, image, nil)
+    return CGImageDestinationFinalize(target) ? bytes as Data : nil
 }

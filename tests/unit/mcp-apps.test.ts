@@ -43,6 +43,7 @@ import { getSetting, setSetting } from '@/lib/settings';
 import { acceptMcpDrift, offeredTools, refreshMcpServer } from '@/lib/mcp/servers';
 import { GET, POST } from '@/app/api/mcp-apps/[id]/route';
 import { grantToolForBot, revokeToolGrant } from '@/app/(chat)/actions';
+import { rewrapWorkflowPayloads } from '@/lib/workflow-rewrap';
 
 const privateMarker = 'SYNTHETIC_COMPONENT_ONLY_8192';
 const result = { content: [{ type: 'text', text: 'Two synthetic rows.' }], structuredContent: { rows: [{ label: 'Alpha' }, { label: 'Beta' }] }, _meta: { privateMarker } };
@@ -125,6 +126,19 @@ describe('Reviewed MCP App descriptors and bounded results', () => {
 });
 
 describe('Native resource capture, persistence and private metadata isolation', () => {
+  it('keeps a captured widget and its completed action readable after retiring their original key', async () => {
+    const { id } = await capture();
+    const action = await callMcpAppTool(p, id, request());
+    expect(action.status).toBe('done');
+    vi.stubEnv('ENCRYPTION_KEYS', 'new:synthetic-replacement');
+    vi.stubEnv('ENCRYPTION_PRIMARY_KID', 'new');
+    expect((await rewrapWorkflowPayloads()).changed).toBe(2);
+    vi.stubEnv('ENCRYPTION_KEY', '');
+    expect((await rewrapWorkflowPayloads()).changed).toBe(0);
+    expect((await loadMcpApp(p, id)).html).toBe(html);
+    expect(await listMcpAppActions(p, id)).toEqual([action]);
+    expect(fixture.calls).toEqual(['refresh']);
+  });
   it('captures the synthetic Ticket Tracker draft and retains safe diagnostics when its sandbox is disabled', async () => {
     const def = toToolDef(ticketDraftTool)!;
     await db.update(schema.mcpServers).set({ toolsSnapshot: [def], toolsHash: snapshotHash([def]) });

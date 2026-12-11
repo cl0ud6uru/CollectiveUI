@@ -39,6 +39,8 @@ export type EventDraft = { kind: "chunk"; chunk: UIMessageChunk; transient?: boo
 
 /** Provider state saved at a pause, so the next segment can continue without the live stream (agent_runs.resume_state). */
 export type ResumeState = {
+  /** Earliest time another sweeper may retry settling this expired approval. */
+  approvalExpiryRetryAt?: number;
   /** Native continuation budget and the exact durable assignments this segment awaits. */
   native?: { deadlineAt: number; sessionVersion: number; stepsUsed: number; maxSteps: number; taskIds: string[]; background?: boolean };
   /**

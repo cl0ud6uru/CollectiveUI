@@ -5,6 +5,8 @@ export const coreIntegrationSuites = [
   'tests/integration/model-routing.test.ts',
   'tests/integration/runs-exec.test.ts',
   'tests/integration/runs-web.test.ts',
+  'tests/integration/knowledge-search.test.ts',
+  'tests/integration/admin-apps.test.ts',
 ];
 
 /** A green command with missing prerequisites or skipped cases is not integration proof. */

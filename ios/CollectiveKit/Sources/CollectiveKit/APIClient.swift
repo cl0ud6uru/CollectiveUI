@@ -225,7 +225,11 @@ public final class APIClient: @unchecked Sendable {
     }
 
     public func inbox() async throws -> [InboxItem] {
-        return try await get("/api/mobile/v1/inbox", as: InboxResponse.self).items
+        return try await inboxPage().items
+    }
+
+    public func inboxPage() async throws -> InboxResponse {
+        try await get("/api/mobile/v1/inbox", as: InboxResponse.self)
     }
 
     /// Marks one item read, or everything when `id` is nil.
@@ -341,24 +345,35 @@ public final class APIClient: @unchecked Sendable {
         mimeType: String,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> UploadedFile {
-        var request = try makeRequest("/api/files", method: "POST")
+        guard data.count <= Multipart.maximumFileBytes else { throw AttachmentSizeError.tooLarge }
         let boundary = "CollectiveUI-\(UUID().uuidString)"
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         let body = Multipart.body(boundary: boundary, fieldName: "file", filename: filename, mimeType: mimeType, data: data)
+        return try await upload(body: .bytes(body), boundary: boundary, progress: progress)
+    }
+
+    public func upload(prepared: Multipart.FileBody, progress: (@Sendable (Double) -> Void)? = nil) async throws -> UploadedFile {
+        try await upload(body: .file(prepared.url), boundary: prepared.boundary, progress: progress)
+    }
+
+    private enum UploadBody { case bytes(Data), file(URL) }
+
+    private func upload(body: UploadBody, boundary: String, progress: (@Sendable (Double) -> Void)?) async throws -> UploadedFile {
+        var request = try makeRequest("/api/files", method: "POST")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         let box = ProgressObservationBox()
         let session = self.session
         let uploadRequest = request
+        defer { box.observation?.invalidate() }
         let result: (Data, URLResponse) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
-            let task = session.uploadTask(with: uploadRequest, from: body) { responseData, response, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                guard let responseData, let response else {
-                    continuation.resume(throwing: APIError.invalidResponse)
-                    return
-                }
-                continuation.resume(returning: (responseData, response))
+            let complete: @Sendable (Data?, URLResponse?, Error?) -> Void = { data, response, error in
+                if let error { continuation.resume(throwing: error) }
+                else if let data, let response { continuation.resume(returning: (data, response)) }
+                else { continuation.resume(throwing: APIError.invalidResponse) }
+            }
+            let task: URLSessionUploadTask
+            switch body {
+            case .bytes(let data): task = session.uploadTask(with: uploadRequest, from: data, completionHandler: complete)
+            case .file(let url): task = session.uploadTask(with: uploadRequest, fromFile: url, completionHandler: complete)
             }
             if let progress {
                 box.observation = task.progress.observe(\.fractionCompleted, options: [.new]) { observed, _ in
@@ -367,8 +382,6 @@ public final class APIClient: @unchecked Sendable {
             }
             task.resume()
         }
-        box.observation?.invalidate()
-        box.observation = nil
         guard let http = result.1 as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
@@ -430,21 +443,7 @@ private final class ProgressObservationBox: @unchecked Sendable {
     var observation: NSKeyValueObservation?
 }
 
-public enum Multipart {
-    public static func body(boundary: String, fieldName: String, filename: String, mimeType: String, data: Data) -> Data {
-        let safeName = filename
-            .replacingOccurrences(of: "\"", with: "'")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-        var body = Data()
-        body.append(Data("--\(boundary)\r\n".utf8))
-        body.append(Data("Content-Disposition: form-data; name=\"\(fieldName)\"; filename=\"\(safeName)\"\r\n".utf8))
-        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
-        body.append(data)
-        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
-        return body
-    }
-}
+
 
 /// Prevent redirect responses from moving an authenticated request to another origin.
 final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {

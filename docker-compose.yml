@@ -61,7 +61,7 @@ services:
       - ./certs:/etc/portal/certs:ro # see the worker
     depends_on:
       db: { condition: service_healthy }
-      worker: { condition: service_started } # the worker applies migrations on start
+      worker: { condition: service_healthy } # migrations and queue initialization have completed
 
   # Browser-facing via a dedicated HTTPS reverse proxy origin, never through the portal's origin.
   mcp-app-sandbox:

@@ -27,6 +27,8 @@ const user={id:'synthetic-user',name:'Demo User',email:null,isAdmin:false,canCre
 const branding={appName:'CollectiveUI',welcomeText:'',logoEmoji:'✨'};
 const convs=[{id:'synthetic-group',title:target.name,botId:null,appId:null,source:'chat',isGroup:true,memberBotIds:members.map(b=>b.id),pinned:false,folderId:null,updatedAt:'2026-10-11'}];
 const params=new URLSearchParams(location.search);
+if(params.has('group')) target.kind='group';
+if(params.has('unanswered')) initialRows.length=1;
 if(params.has('empty')) initialRows.length=0;
 if(params.has('hermes')) target.hermes=true;
 if(params.has('approval')) initialRows[1].message.parts=[{type:'tool-synthetic_write',toolCallId:'fixture-tool',state:'approval-requested',input:{value:'synthetic'},approval:{id:'fixture-approval'}}];
@@ -60,7 +62,7 @@ const snapshot = () => ({ conversationId: 'synthetic-group', initialRows: rows, 
   run: active ? { id: 'fixture-run', status: 'running', segment: 0 } : null, resume: active });
 const admit = input => {
   if (input.message.role === 'assistant') rows = rows.map(r => r.id === input.message.id ? { ...r, message: input.message } : r);
-  else rows.push(row(input.message, input.parentId));
+  else if (!input.recoverGroupReply || !rows.some(r => r.id === input.message.id)) rows.push(row(input.message, input.parentId));
   active = true;
 };
 const finish = () => {
@@ -74,6 +76,7 @@ createServer(async (req, res) => {
   if (url.pathname === '/fixture/reset') {
     closeStreams(); for (const done of delayed.splice(0)) done();
     requests = []; stopRequests = []; active = false; rows = url.searchParams.has('empty') ? [] : structuredClone(seedRows);
+    if (url.searchParams.has('unanswered') && !url.searchParams.has('finished')) rows.length=1;
     if (url.searchParams.has('approval')) rows[1].message.parts = [{ type: 'tool-synthetic_write', toolCallId: 'fixture-tool', state: 'approval-requested', input: { value: 'synthetic' }, approval: { id: 'fixture-approval' } }];
     sendMode = 'stream'; stopMode = 'success'; snapshotError = false; json(res, {}); return;
   }

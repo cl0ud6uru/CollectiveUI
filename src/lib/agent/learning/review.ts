@@ -12,7 +12,7 @@ import { cleanLearningText, containsPrivateIdentity, lessonDisposition, privateE
 import { learningIsEnabled, recordLearningRevision, visibleLearningScope } from "./store";
 import { learningReviewSchema, lessonContentSchema } from "./types";
 import { teamUsesNativeLearning, withNonTeamLearning } from '@/lib/hermes-team/learning';
-import { hasUnapprovedMemoryWrite, memoryConsentRequired } from "../memory-consent";
+import { hasUnapprovedMemoryWrite, memoryConsentRequired, personalLearningPath } from "../memory-consent";
 
 async function runUsesHermesLearning(runId: string) {
   const [run] = await db.select({ conversationId: agentRuns.conversationId }).from(agentRuns).where(eq(agentRuns.id, runId));
@@ -72,7 +72,8 @@ export async function reviewNativeRun(runId: string) {
     const response = rowToUIMessage(reply);
     const evidence = successfulToolEvidence(response);
     const successfulIds = new Set(evidence.map(e => e.callId));
-    const path = pathTo(await loadMessageRows(conv.id, q), run.messageId);
+    const path = await personalLearningPath(conv, pathTo(await loadMessageRows(conv.id, q), run.messageId), q);
+    if (!path.length) return finishWithoutLearning();
     const lastUser = [...path].reverse().find(m => m.role === "user");
     const explicitLearning = /\b(remember|learn|prefer|always|instead|actually|correction)\b/i.test(lastUser ? partsToText(lastUser.parts) : "");
     if (!evidence.length && !explicitLearning) return finishWithoutLearning();

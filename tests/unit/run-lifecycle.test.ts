@@ -1,5 +1,7 @@
 import { NativeRunBudgetError } from "@/lib/llm/run-budget-policy";
 import { tool, type UIMessageChunk } from "ai";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { newestNativeAttachments } from "@/lib/llm/providers/hermes/model";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +10,8 @@ import { z } from "zod";
 const h = vi.hoisted(() => ({
   resolveModel: vi.fn(),
   generateTitle: vi.fn(async () => "A title"),
+  titleRows: vi.fn(async () => [{ id: "c1" }]),
+  updateWhere: vi.fn(),
   buildToolset: vi.fn(),
   attachments: vi.fn(async (history: unknown) => history),
   upsertMessage: vi.fn(async () => {}),
@@ -24,7 +28,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("@/db", () => {
-  const chain = { set: () => chain, where: async () => {}, values: () => chain, onConflictDoUpdate: () => Promise.resolve() };
+  const chain = { set: () => chain, where: (condition: unknown) => { h.updateWhere(condition); return { returning: h.titleRows }; }, values: () => chain, onConflictDoUpdate: () => Promise.resolve() };
   return { db: { update: () => chain, insert: () => chain } };
 });
 vi.mock("@/lib/settings", () => ({ getSetting: async (key: string) => key === "decisions"
@@ -205,6 +209,16 @@ describe("runTurn", () => {
     expect(h.close).toHaveBeenCalledTimes(1);
   });
 
+  it("sends the original multi-MiB PDF to Hermes under the default context budget", async () => {
+    const original = Buffer.alloc(4 * 1024 * 1024, 37).toString("base64");
+    const file = { type: "file" as const, mediaType: "application/pdf", filename: "report.pdf", url: `data:application/pdf;base64,${original}` };
+    const r = await turn({ app: { ...base().app, provider: "hermes" }, history: [{ id: "prompt", role: "user", parts: [file] }] });
+    expect(r.done.error).toBeUndefined();
+    const [received] = newestNativeAttachments(model.doStreamCalls[0].prompt);
+    expect(received.name).toBe("report.pdf");
+    expect(received.contentBase64).toBe(original);
+  });
+
   it("a model error chunk fails the turn: done.error is the text the chunk showed (never the provider's body)", async () => {
     useModel(
       streamOf([
@@ -273,6 +287,16 @@ describe("runTurn", () => {
     expect(h.buildToolset.mock.calls[0][0].usage).toBe(scope);
     expect((h.generateTitle.mock.calls[0] as unknown[])[2]).toMatchObject({ usage: scope });
     expect(r.chunks).toContainEqual({ type: "data-title", data: { title: "A title" }, transient: true });
+  });
+
+  it("keeps a manual rename when the title generator finishes later", async () => {
+    h.titleRows.mockResolvedValueOnce([]); // The row no longer matches the original title.
+    const result = await turn({ conversation: { ...base().conversation, title: "New chat" } });
+    const firstUpdate = new PgDialect().sqlToQuery(h.updateWhere.mock.calls[0][0]);
+    expect(firstUpdate.sql).toContain('"conversations"."title"');
+    expect(firstUpdate.params).toEqual(["c1", "New chat"]);
+    expect(result.chunks.some(chunk => chunk.type === "data-title")).toBe(false);
+    expect(result.done.error).toBeUndefined();
   });
 
   it("makes a blocked title's budget reason visible while retaining the text-derived title", async () => {

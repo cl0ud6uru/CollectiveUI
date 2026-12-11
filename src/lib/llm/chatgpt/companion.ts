@@ -5,7 +5,7 @@ import { db, type DbOrTx } from '@/db';
 import { auditLog, chatgptCompanionAttempts, personalCodexAccounts, userCredentials } from '@/db/schema';
 import { resolvePrincipal, type Principal } from '@/lib/auth/groups';
 import { HttpError } from '@/lib/authz';
-import { decrypt, encrypt } from '@/lib/crypto';
+import { AAD, decrypt, encrypt } from '@/lib/crypto';
 import { getSetting } from '@/lib/settings';
 import { assertNoCodexWork, lockPersonalOwner } from '@/personal-codex/accounts';
 import { AckSchema, CompanionHostIdSchema, CustodySchema, EnvelopeSchema, SnapshotSchema, TicketSchema, credentialDigest,
@@ -28,9 +28,8 @@ type Attempt = typeof chatgptCompanionAttempts.$inferSelect;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const random = () => randomBytes(32).toString('base64url');
 const failure = () => new HttpError(409, 'The local sign-in was not confirmed. Check its status before retrying.');
-const aad = (attempt: Attempt) => `chatgpt_companion_attempts.payload_enc|${attempt.id}|${attempt.userId}`;
-const unpack = (attempt: Attempt) => payloadSchema.parse(JSON.parse(decrypt(attempt.payloadEnc, aad(attempt))));
-const pack = (attempt: Pick<Attempt, 'id' | 'userId'>, payload: z.infer<typeof payloadSchema>) => encrypt(JSON.stringify(payloadSchema.parse(payload)), `chatgpt_companion_attempts.payload_enc|${attempt.id}|${attempt.userId}`);
+const unpack = (attempt: Attempt) => payloadSchema.parse(JSON.parse(decrypt(attempt.payloadEnc, AAD.companionPayload(attempt.id, attempt.userId))));
+const pack = (attempt: Pick<Attempt, 'id' | 'userId'>, payload: z.infer<typeof payloadSchema>) => encrypt(JSON.stringify(payloadSchema.parse(payload)), AAD.companionPayload(attempt.id, attempt.userId));
 const matches = (value: string, expected: string) => timingSafeEqual(Buffer.from(hash(value)), Buffer.from(expected));
 const publicKey = (privateKey: string) => createPublicKey(privateKey).export({ type: 'spki', format: 'pem' }).toString();
 

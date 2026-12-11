@@ -19,7 +19,7 @@ import { db } from "@/db";
 import { aiApps, conversationBots, conversations, toolCalls, type AiApp, type Bot, type Conversation } from "@/db/schema";
 import type { Principal } from "@/lib/auth/groups";
 import { HttpError, getAccessibleBot } from "@/lib/authz";
-import { insertMessage, partsToText, setCurrentLeaf, type PortalUIMessage } from "@/lib/chat/store";
+import { insertMessage, messageText, setCurrentLeaf, type PortalUIMessage } from "@/lib/chat/store";
 import { toolApprovalSecret } from "@/lib/crypto";
 import { newId } from "@/lib/ids";
 import { nativeErrorText } from "@/lib/llm/native-errors";
@@ -33,6 +33,7 @@ import { resolveAttachmentsForModel } from "./prepare";
 import { compactModelContext, resolveContextBudget } from "./context-budget";
 import { toolStatus } from "./persist";
 import { buildToolset } from "./toolset";
+import { releaseGroupReply, type GroupReplyAttempt } from "@/lib/chat/group-reply-attempt";
 import { beginGroupBotWork } from "@/lib/chat/group-bot-work";
 
 /** Max bot replies per user message, so handoffs can't loop forever. */
@@ -69,22 +70,22 @@ export async function loadGroupMembers(principal: Principal, conversationId: str
 }
 
 /**
- * Preserve resolved user images and flatten bot replies into labelled turns for one bot. Other bots' replies are labelled
+ * Preserve resolved user attachments and flatten bot replies into labelled turns for one bot. Other bots' replies are labelled
  * with their names so each model knows who said what.
  */
-export function groupTranscript(history: PortalUIMessage[], selfId: string): ModelMessage[] {
+export function groupTranscript(history: PortalUIMessage[], selfId: string, provider?: AiApp["provider"]): ModelMessage[] {
   const out: ModelMessage[] = [];
   for (const m of history) {
     if (m.role === "user") {
       const content: Exclude<UserModelMessage["content"], string> = [];
       for (const p of m.parts) {
         if (p.type === "text") content.push({ type: "text", text: p.text });
-        // Only the resolver's inline images: never pass browser file routes or remote URLs to a provider.
-        else if (p.type === "file" && p.mediaType.startsWith("image/") && p.url.startsWith(`data:${p.mediaType};base64,`))
-          content.push({ type: "file", data: p.url, mediaType: p.mediaType });
+        // Only owned files resolved inline. Hermes also stages original documents for its file tools.
+        else if (p.type === "file" && (provider === "hermes" || p.mediaType.startsWith("image/")) && p.url.startsWith(`data:${p.mediaType};base64,`))
+          content.push({ type: "file", data: p.url, mediaType: p.mediaType, filename: p.filename });
       }
-      const hasImage = content.some(p => p.type === "file");
-      out.push({ role: "user", content: hasImage ? content : partsToText(m.parts) || "(attachment)" });
+      const hasFile = content.some(p => p.type === "file");
+      out.push({ role: "user", content: hasFile ? content : messageText(m.parts) || "(attachment)" });
       continue;
     }
     let speaker: SpeakerData | null = null;
@@ -133,12 +134,15 @@ export async function runGroupTurn(opts: {
   conversation: Conversation;
   members: GroupMember[];
   history: PortalUIMessage[];
+  attempt?: GroupReplyAttempt;
+  /** The selected branch when regenerating. Keep it visible until a replacement is saved. */
+  replaceLeafId?: string | null;
   abortSignal?: AbortSignal;
 }) {
   const { principal, conversation, members, history } = opts;
   const toolSettings = await getSetting("tools");
   const lastUser = [...history].reverse().find((m) => m.role === "user");
-  const userText = lastUser ? partsToText(lastUser.parts) : "";
+  const userText = lastUser ? messageText(lastUser.parts) : "";
   const roster = members.map((m) => ({ id: m.bot.id, name: m.bot.name }));
   const parentId = history.at(-1)?.id ?? null;
   const useMemory = await memoryEnabled(principal.user.id);
@@ -201,7 +205,7 @@ export async function runGroupTurn(opts: {
           });
 
           const visible = await resolveAttachmentsForModel(history, app, conversation.userId);
-          const messages = groupTranscript(visible, bot.id);
+          const messages = groupTranscript(visible, bot.id, app.provider);
           const handoff = spoken.filter((s) => s.id !== bot.id);
           if (handoff.length) {
             messages.push({
@@ -243,6 +247,7 @@ export async function runGroupTurn(opts: {
                 instructions,
                 tools: toolset!.tools,
                 omittedTurnsBefore: omittedContextTurns,
+                hermesAttachments: app.provider === "hermes",
               });
               omittedContextTurns = bounded.omittedTurns;
               if (bounded.notice && bounded.notice !== lastContextNotice) {
@@ -305,8 +310,9 @@ export async function runGroupTurn(opts: {
     onEnd: async ({ responseMessage }) => {
       try {
         await Promise.allSettled(usageScope.pending);
-        if (!responseMessage.parts.length) return;
         await db.transaction(async tx => {
+        if (opts.attempt && !(await releaseGroupReply(opts.attempt, tx))) return;
+        if (!responseMessage.parts.length) return;
         await receiveGroupResults(tx, principal.user.id, conversation.id, responseMessage);
         await insertMessage(conversation.id, responseMessage, parentId, {
           model: "group",
@@ -316,7 +322,8 @@ export async function runGroupTurn(opts: {
           // who paid for each call is in usage_events. A non-null value marks the row as ledger-era (src/lib/usage.ts).
           billingSource: "org",
         }, tx);
-        await setCurrentLeaf(conversation.id, responseMessage.id, {}, tx);
+        const selectedLeaf = opts.replaceLeafId === undefined ? parentId : opts.replaceLeafId;
+        await setCurrentLeaf(conversation.id, responseMessage.id, { onlyFrom: [selectedLeaf ?? responseMessage.id] }, tx);
         await tx.update(conversations).set({ updatedAt: sql`now()` }).where(eq(conversations.id, conversation.id));
         // Audit tool calls, attributed to the bot that was speaking.
         let speaker: string | null = null;
@@ -345,6 +352,8 @@ export async function runGroupTurn(opts: {
         });
       } catch (err) {
         nativeErrorText(err);
+        // An unsuccessful transaction left the prompt unanswered. Let an explicit retry claim it.
+        if (opts.attempt) await releaseGroupReply(opts.attempt).catch(nativeErrorText);
       }
     },
   });

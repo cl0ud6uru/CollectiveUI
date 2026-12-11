@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   auth-identity-postgres:
-    name: LDAP identity, account lock and mobile provider regressions
+    name: LDAP identity, local MFA, account lock and mobile provider regressions
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -41,3 +41,13 @@ jobs:
           DATABASE_URL: postgres://fixture_auth:synthetic-auth-only@127.0.0.1:5432/collective_auth_identity_test
           DATABASE_POOL_MAX: '1'
         run: npx vitest run --project integration tests/integration/auth-identity.test.ts tests/integration/mobile-auth.test.ts --maxWorkers=1
+      - name: Verify local MFA, password replacement and key rotation on a fresh database
+        env:
+          DATABASE_URL: postgres://fixture_auth:synthetic-auth-only@127.0.0.1:5432/collective_local_mfa_test
+          PGPASSWORD: synthetic-auth-only
+          LOCAL_MFA_INTEGRATION: '1'
+        run: |
+          createdb --host=127.0.0.1 --username=fixture_auth collective_local_mfa_test
+          npm run db:migrate
+          npx vitest run --project integration tests/integration/secrets-rewrap.test.ts --maxWorkers=1
+          npx vitest run --project integration tests/integration/local-factors.test.ts --maxWorkers=1

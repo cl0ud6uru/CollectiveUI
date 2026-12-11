@@ -27,7 +27,7 @@ import { lockUserRuns } from "@/lib/runs/lock";
 import { stopRuns } from "@/lib/runs/store";
 import { withoutOpenAIMetadata } from "@/lib/agent/replay";
 import { isGrantable, toolGrantName } from "@/lib/agent/tool-names";
-import { getAccessibleBot, getAccessibleModel, getOwnedConversation, listAccessibleBots, HttpError } from "@/lib/authz";
+import { getAccessibleBot, getAccessibleModel, getOwnedConversation, HttpError } from "@/lib/authz";
 import { CLIENT_ID_RE } from "@/lib/ids";
 import { openSideChat } from "@/lib/chat/side";
 import { assertDefaultBot } from "@/lib/chat/targets";
@@ -263,6 +263,7 @@ export async function continueSharedConversation(token: string): Promise<string>
     for (const m of path) {
       const nid = newId();
       const parts = stripTaskLinks(closedForCopy(m.role, withoutSharedAttachments(m.parts as unknown[]).parts.map(part => part && typeof part === "object" ? withoutOpenAIMetadata(part) : part)));
+      const metadata = { ...m.metadata, inheritedFromSharedChat: true };
       await tx.insert(messages).values({
         id: nid,
         conversationId: newConvId,
@@ -272,7 +273,7 @@ export async function continueSharedConversation(token: string): Promise<string>
         // reasoning belong to the sharer's account, so they are dropped too (see src/lib/agent/replay.ts). Approvals
         // still pending belong to the sharer's turn (a Hermes one names the sharer's live run): closed in the copy.
         parts,
-        metadata: copiedMessageMetadata(m.metadata, copiedTargets),
+        metadata: copiedMessageMetadata(metadata, copiedTargets),
         model: m.model,
         searchText: partsToText(parts),
       });

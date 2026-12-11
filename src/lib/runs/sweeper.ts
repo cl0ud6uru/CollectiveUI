@@ -20,12 +20,13 @@ import { readEvents, type StoredEvent } from "./log";
 import { stopProviderRun } from "./provider-stop";
 import { closeOpenParts, openStreamIdsOf, rebuildMessage, replayFilter } from "./replay";
 import { finalizeRunTx, type FinalizeFrom } from "./state";
-import { abortQueuedRun } from "./store";
+import { abortQueuedRun, afterNativeApprovalExpired, expireNativeApprovalTx } from "./store";
 import { FINAL_STATUSES, runConfig, type AgentRun, type FinalStatus } from "./types";
 
 export const WORKER_LOST = "The worker running this reply stopped. Try again.";
 
 const STALE_BATCH = 20;
+const APPROVAL_EXPIRY_RETRY_MS = 30_000;
 const REQUEUE_BATCH = 100;
 const READ_BATCH = 1000;
 const PURGE_BATCH = 5000;
@@ -152,6 +153,39 @@ async function interruptStale(): Promise<number> {
     }
   }
   return n;
+}
+
+/** Settle unattended native approvals whose execution budget can no longer admit a decision. */
+export async function expireWaitingApprovals() {
+  const now = Date.now();
+  // Claim before settling each run separately. Other workers can take the next batch, and a failed
+  // audit or a worker exit leaves the claim eligible again after a short delay.
+  const { rows: candidates } = await db.execute<{ id: string }>(sql`
+    with candidates as materialized (
+      select id from ${agentRuns}
+      where status = 'waiting'
+        and (resume_state->'native'->'deadlineAt' <= to_jsonb(${now}::bigint)
+          or resume_state->'native'->'stepsUsed' >= resume_state->'native'->'maxSteps')
+        and coalesce(resume_state->'approvalExpiryRetryAt', '0'::jsonb) <= to_jsonb(${now}::bigint)
+      order by updated_at, id limit ${STALE_BATCH} for update skip locked
+    )
+    update ${agentRuns} set updated_at = now(),
+      resume_state = jsonb_set(resume_state, '{approvalExpiryRetryAt}', to_jsonb(${now + APPROVAL_EXPIRY_RETRY_MS}::bigint))
+    from candidates where ${agentRuns.id} = candidates.id
+    returning ${agentRuns.id}
+  `);
+  for (const { id } of candidates) {
+    try {
+      const expired = await db.transaction(async tx => {
+        const [run] = await tx.select().from(agentRuns)
+          .where(and(eq(agentRuns.id, id), eq(agentRuns.status, "waiting"))).for("update", { skipLocked: true });
+        return run && expireNativeApprovalTx(tx, run);
+      });
+      if (expired) await afterNativeApprovalExpired(expired);
+    } catch (err) {
+      console.error(`[runs] could not expire native approval for ${id}`, err);
+    }
+  }
 }
 
 async function requeueLost(afterMs: number): Promise<{ requeued: number; cancelled: number }> {
@@ -319,6 +353,7 @@ export async function sweepRuns(opts: { startup?: boolean } = {}): Promise<Sweep
   await step("interrupting stale runs", async () => {
     out.interrupted = await interruptStale();
   });
+  await step("expiring native approvals", expireWaitingApprovals);
   await step("re-enqueueing lost runs", async () => {
     Object.assign(out, await requeueLost(opts.startup ? 0 : runConfig().requeueAfterMs));
   });

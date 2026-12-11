@@ -31,6 +31,9 @@ import { PET_ANIMATIONS } from "@/lib/pets/atlas";
 import { approvePetAppearance, assignPetGenerationPreviewPrivately, consentPetBuild, createPetGenerationJob, generateAppearance, getPetGenerationJob, getPetGenerationMemberPageData, petGenerationImage, rebuildPetGenerationPreview, retryPetGenerationSlot, runPetGenerationSlot, savePetGenerationPreview } from "@/lib/pets/generation";
 
 let admin: Principal;
+// These cases assemble and validate every 1024px sprite in the preview.
+const fullPreviewTest = { timeout: 30_000 };
+
 const configure = async () => {
   await db.update(schema.users).set({ isAdmin: true }).where(eq(schema.users.id, "admin"));
   admin = (await loadPrincipal("admin"))!;
@@ -79,7 +82,7 @@ describe("durable admin pet generation", () => {
     await expect(getPetGenerationJob(member, job.id)).rejects.toMatchObject({ status: 403 });
   });
 
-  it("assigns a reviewed generated v2 preview into the member's private pet slot", async () => {
+  it("assigns a reviewed generated v2 preview into the member's private pet slot", fullPreviewTest, async () => {
     await db.insert(schema.groups).values({ id: "pet-builders", name: "Pet builders" });
     await db.insert(schema.groupMembers).values({ groupId: "pet-builders", userId: "member" });
     await setSetting("petGeneration", { enabled: true, providerConnectionId: "official-openai", modelId: "gpt-image-2.5-sunburst", access: "selected", allowedGroupIds: ["pet-builders"], allowedUpns: [] });
@@ -106,7 +109,7 @@ describe("durable admin pet generation", () => {
     expect(await db.select().from(schema.petCatalog)).toHaveLength(0);
   });
 
-  it("requires staged consent, never replays a slot and validates a complete v2 preview before draft save", async () => {
+  it("requires staged consent, never replays a slot and validates a complete v2 preview before draft save", fullPreviewTest, async () => {
     const generatedImage = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 33, g: 128, b: 200, alpha: 1 } } }).png().toBuffer();
     const generator = vi.fn(async () => ({ image: generatedImage, inputTokens: 10, outputTokens: 20 })) as unknown as typeof generatePetImage;
     const job = await createPetGenerationJob(admin, { displayName: "Fixture pet", description: "A blue helper character." });
@@ -207,7 +210,7 @@ describe("durable admin pet generation", () => {
     expect((await getPetGenerationJob(admin, job.id)).slots.find(slot => slot.slotKey === "idle" && slot.isLatest)).toMatchObject({ slotKey: "idle", attempt: 2, status: "succeeded" });
   });
 
-  it("rejects an atlas with empty cells and only exposes a preview after a paid retry fills the failed state", async () => {
+  it("rejects an atlas with empty cells and only exposes a preview after a paid retry fills the failed state", fullPreviewTest, async () => {
     const generatedImage = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 33, g: 128, b: 200, alpha: 1 } } }).png().toBuffer();
     const blankImage = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).png().toBuffer();
     const job = await createPetGenerationJob(admin, { displayName: "Fixture pet", description: "A blue helper character." });
@@ -224,7 +227,7 @@ describe("durable admin pet generation", () => {
     expect((await getPetGenerationJob(admin, job.id)).hasPreview).toBe(true);
   });
 
-  it("recovers a failed nonbillable preview assembly from successful saved slot receipts", async () => {
+  it("recovers a failed nonbillable preview assembly from successful saved slot receipts", fullPreviewTest, async () => {
     const generatedImage = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 33, g: 128, b: 200, alpha: 1 } } }).png().toBuffer();
     const job = await createPetGenerationJob(admin, { displayName: "Fixture pet", description: "A blue helper character." });
     const generator = vi.fn(async () => ({ image: generatedImage })) as unknown as typeof generatePetImage;
@@ -242,7 +245,7 @@ describe("durable admin pet generation", () => {
     expect(generator).toHaveBeenCalledTimes(11);
   });
 
-  it("does not commit or save a preview assembled from slot receipts replaced during assembly", async () => {
+  it("does not commit or save a preview assembled from slot receipts replaced during assembly", fullPreviewTest, async () => {
     const generatedImage = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 33, g: 128, b: 200, alpha: 1 } } }).png().toBuffer();
     const job = await createPetGenerationJob(admin, { displayName: "Fixture pet", description: "A blue helper character." });
     const generator = vi.fn(async () => ({ image: generatedImage })) as unknown as typeof generatePetImage;
@@ -262,7 +265,7 @@ describe("durable admin pet generation", () => {
     expect((await db.select().from(schema.petCatalog))).toHaveLength(0);
   });
 
-  it("rejects paid slot replacement after a catalog draft exists", async () => {
+  it("rejects paid slot replacement after a catalog draft exists", fullPreviewTest, async () => {
     const generatedImage = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 33, g: 128, b: 200, alpha: 1 } } }).png().toBuffer();
     const job = await createPetGenerationJob(admin, { displayName: "Fixture pet", description: "A blue helper character." });
     const generator = vi.fn(async () => ({ image: generatedImage })) as unknown as typeof generatePetImage;
@@ -277,7 +280,7 @@ describe("durable admin pet generation", () => {
     expect((await getPetGenerationJob(admin, job.id)).slots.filter(slot => slot.slotKey === "idle")).toHaveLength(1);
   });
 
-  it("rejects catalog save when replacement artwork lands after the user reviewed the prior preview", async () => {
+  it("rejects catalog save when replacement artwork lands after the user reviewed the prior preview", fullPreviewTest, async () => {
     const reviewedImage = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 33, g: 128, b: 200, alpha: 1 } } }).png().toBuffer();
     const replacementImage = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 200, g: 33, b: 128, alpha: 1 } } }).png().toBuffer();
     const job = await createPetGenerationJob(admin, { displayName: "Review race", description: "Synthetic artwork fixture." });

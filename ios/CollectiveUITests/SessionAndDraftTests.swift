@@ -128,6 +128,20 @@ final class SessionAndDraftTests: XCTestCase {
         XCTAssertEqual(model.phase, .setup)
     }
 
+    func testCanMarkOlderInboxItemsReadWhenVisiblePageIsRead() async throws {
+        let model = AppModel(credentials: MemoryCredentials(["baseURL": server.absoluteString, "token": "fixture"]),
+            defaults: defaults, draftRoot: root, session: FixtureProtocol.session(), launchDemo: false)
+        let readItem = try JSONDecoder().decode(InboxItem.self, from: Data(#"{"read":true}"#.utf8))
+        let page = Array(repeating: readItem, count: 100)
+        FixtureProtocol.handler = { _ in .init(data: Data(#"{"inboxUnread":1}"#.utf8)) }
+        await model.refreshShell()
+        XCTAssertTrue(model.canMarkInboxRead(visibleItems: page))
+        FixtureProtocol.handler = { _ in .init(data: Data(#"{"inboxUnread":0}"#.utf8)) }
+        await model.refreshShell()
+        XCTAssertFalse(model.canMarkInboxRead(visibleItems: page))
+        XCTAssertTrue(model.canMarkInboxRead(visibleItems: page, earlierUnread: true))
+    }
+
     func testOlderShellResponseCannotReplaceNewerSnapshotOrSetAnError() async {
         let model = AppModel(credentials: MemoryCredentials(["baseURL": server.absoluteString, "token": "fixture"]),
             defaults: defaults, draftRoot: root, session: FixtureProtocol.session(), launchDemo: false)

@@ -17,7 +17,7 @@ vi.mock("@/db", async () => {
 
 import { db, schema } from "@/db";
 import { afterRunTransition } from "@/lib/runs/hooks";
-import { reconcileRoutines } from "@/lib/runs/sweeper";
+import { expireWaitingApprovals, reconcileRoutines } from "@/lib/runs/sweeper";
 import type { PortalUIMessage } from "@/lib/chat/store";
 import type { AgentRunStatus } from "@/lib/runs/types";
 
@@ -120,6 +120,53 @@ describe("durable routine Inbox notifications (production hooks with migrated PG
     expect((await routine()).status).toBe("succeeded");
     expect((await inbox()).map(item => item.kind).sort()).toEqual(["approval", "approval", "routine_result"]);
     expect(fixture.mail).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes unattended expired approvals, settles their routine and delivers one Inbox error", async () => {
+    const waiting = await transition("waiting", 0);
+    await afterRunTransition(waiting, "waiting", message);
+    const native = { deadlineAt: Date.now() + 60_000, sessionVersion: 0, stepsUsed: 1, maxSteps: 2, taskIds: [] };
+    await db.update(schema.agentRuns).set({ resumeState: { native } }).where(eq(schema.agentRuns.id, waiting.id));
+    await expireWaitingApprovals();
+    expect((await agent()).status).toBe("waiting");
+
+    await db.update(schema.agentRuns).set({ resumeState: { native: { ...native, deadlineAt: Date.now() - 1 } } }).where(eq(schema.agentRuns.id, waiting.id));
+    await expireWaitingApprovals();
+    await expireWaitingApprovals();
+    expect((await agent()).status).toBe("failed");
+    expect((await routine()).status).toBe("failed");
+    expect((await inbox()).map(item => item.kind).sort()).toEqual(["approval", "routine_error"]);
+    expect(fixture.mail).not.toHaveBeenCalled();
+  });
+
+  it("lets a second sweeper reach later approvals when an entire expiry batch fails", async () => {
+    const native = { deadlineAt: Date.now() - 1, sessionVersion: 0, stepsUsed: 1, maxSteps: 2, taskIds: [] };
+    await transition("waiting", 0);
+    await db.update(schema.agentRuns).set({ resumeState: { native } }).where(eq(schema.agentRuns.id, "agent-run"));
+    const ids = Array.from({ length: 20 }, (_, index) => `blocked-${index}`);
+    await db.insert(schema.messages).values(ids.map(id => ({ id, conversationId: "chat", role: "assistant" as const, parts: [
+      { type: "tool-remember", state: "approval-requested", toolCallId: "call", input: {}, approval: { id: "approval" } },
+    ] })));
+    await db.insert(schema.agentRuns).values(ids.map(id => ({ id, userId: "owner", conversationId: "chat", messageId: id,
+      botId: "bot", appId: "model", status: "waiting" as const, updatedAt: new Date(0), resumeState: { native } })));
+    const waiting = () => db.select({ id: schema.agentRuns.id }).from(schema.agentRuns).where(eq(schema.agentRuns.status, "waiting"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    await fixture.client!.exec("ALTER TABLE tool_calls ADD CONSTRAINT reject_blocked_run CHECK (run_id NOT LIKE 'blocked-%') NOT VALID");
+    try {
+      await Promise.all([expireWaitingApprovals(), expireWaitingApprovals()]);
+      await expireWaitingApprovals();
+      expect((await routine()).status).toBe("failed");
+      expect(await waiting()).toHaveLength(ids.length);
+      expect(log).toHaveBeenCalledTimes(ids.length);
+    } finally {
+      log.mockRestore();
+      await fixture.client!.exec("ALTER TABLE tool_calls DROP CONSTRAINT reject_blocked_run");
+    }
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    try {
+      await expireWaitingApprovals();
+      expect(await waiting()).toHaveLength(0);
+    } finally { clock.mockRestore(); }
   });
 
   it.each(["failed", "cancelled", "interrupted"] as const)("recovers a %s outcome atomically without duplicate errors", async status => {

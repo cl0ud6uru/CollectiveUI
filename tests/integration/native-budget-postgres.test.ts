@@ -269,14 +269,41 @@ describe.skipIf(!enabled)('required dedicated PostgreSQL native budget proof', (
     expect(await q.db.select().from(q.schema.memories)).toHaveLength(1);
   }, 30000);
 
-  it('preserves the merged exhausted-step approval preflight before committing a decision', async () => {
+  it('closes final-step approvals without dispatching a tool or admitting a later decision', async () => {
     const harness = await setupHarness(false, 1); const { executeRun } = await import('@/lib/runs/execute'); const { continueRun } = await import('@/lib/runs/store');
     provider({ tool: { name: 'remember', args: { fact: 'Must stay unapproved' } } });
     const setup = await start(harness, 'Synthetic last-step approval'); await executeRun(setup.run.id);
-    const before = (await saved(setup.run.messageId)).parts; const approval = (before as { state?: string; approval?: { id: string } }[]).find(part => part.state === 'approval-requested')!.approval!.id;
+    const parts = (await saved(setup.run.messageId)).parts as { state?: string; approval?: { id: string } }[];
+    const approval = parts.find(part => part.state === 'output-denied')!.approval!.id;
     await expect(continueRun({ principal: harness.principal, conversation: setup.conversation, messageId: setup.run.messageId, decisions: new Map([[approval, { approved: true }]]) })).rejects.toMatchObject({ status: 409 });
-    expect((await saved(setup.run.messageId)).parts).toEqual(before); expect(await q.db.select().from(q.schema.memories)).toHaveLength(0); expect(calls).toHaveLength(1);
+    expect((await saved(setup.run.messageId)).parts).toContainEqual(expect.objectContaining({state:'output-denied',approval:expect.objectContaining({id:approval,approved:false})})); expect(await q.db.select().from(q.schema.memories)).toHaveLength(0); expect(calls).toHaveLength(1);
   }, 30000);
+
+  it('reaches an expired approval while another PostgreSQL session holds the oldest batch', async () => {
+    const { expireWaitingApprovals } = await import('@/lib/runs/sweeper');
+    const { getRun } = await import('@/lib/runs/state');
+    const native = { deadlineAt: 0, stepsUsed: 1, maxSteps: 2, sessionVersion: 0, taskIds: [] };
+    const ids = Array.from({ length: 21 }, (_, index) => `expiry-${index}`);
+    await q.db.insert(q.schema.conversations).values({ id: 'approval-chat', userId: 'owner' });
+    await q.db.insert(q.schema.messages).values(ids.map(id => ({ id, conversationId: 'approval-chat', role: 'assistant' as const,
+      parts: [{ type: 'tool-remember', state: 'approval-requested', toolCallId: 'call', input: {}, approval: { id: 'approval' } }] })));
+    await q.db.insert(q.schema.agentRuns).values(ids.map((id, index) => ({ id, userId: 'owner', conversationId: 'approval-chat',
+      messageId: id, status: 'waiting' as const, resumeState: { native }, updatedAt: new Date(index) })));
+
+    const lock = await q.pool.connect();
+    try {
+      await lock.query('BEGIN');
+      await lock.query('SELECT id FROM agent_runs WHERE id = ANY($1::text[]) FOR UPDATE', [ids.slice(0, 20)]);
+      await expireWaitingApprovals();
+      expect((await getRun(ids[20]))?.status).toBe('failed');
+      expect((await getRun(ids[0]))?.status).toBe('waiting');
+    } finally {
+      await lock.query('ROLLBACK');
+      lock.release();
+    }
+    await expireWaitingApprovals();
+    expect(await q.db.select().from(q.schema.toolCalls).where(eq(q.schema.toolCalls.status, 'denied'))).toHaveLength(ids.length);
+  });
 
   async function pausedChild() {
     const harness = await setupHarness(true); const { executeRun } = await import('@/lib/runs/execute'); const { getRun } = await import('@/lib/runs/state');

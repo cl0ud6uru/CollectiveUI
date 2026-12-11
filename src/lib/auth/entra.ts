@@ -8,9 +8,11 @@ const GRAPH = "https://graph.microsoft.com/v1.0";
 /** Used when the id_token signals group overage (>200 groups). */
 export async function fetchEntraGroupsViaGraph(accessToken: string): Promise<string[]> {
   const ids: string[] = [];
-  let url: string | undefined = `${GRAPH}/me/transitiveMemberOf/microsoft.graph.group?$select=id&$top=999`;
+  // Graph treats the group type cast as an advanced query. Each page needs the consistency header.
+  const headers = { Authorization: `Bearer ${accessToken}`, ConsistencyLevel: "eventual" };
+  let url: string | undefined = `${GRAPH}/me/transitiveMemberOf/microsoft.graph.group?$select=id&$top=999&$count=true`;
   while (url) {
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const res = await fetch(url, { headers });
     if (!res.ok) throw new Error(`Graph groups lookup failed: ${res.status}`);
     const body = (await res.json()) as { value: { id: string }[]; "@odata.nextLink"?: string };
     ids.push(...body.value.map((g) => g.id));
