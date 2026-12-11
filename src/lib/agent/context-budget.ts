@@ -1,4 +1,5 @@
 import { asSchema, type Instructions, type ModelMessage } from "ai";
+import { previewToolResult } from "./tool-result-preview";
 
 /** Conservative fallback for models whose context size has not been configured. */
 export const DEFAULT_CONTEXT_WINDOW_TOKENS = 16_384;
@@ -28,57 +29,91 @@ export type ContextBudget = {
  * Images with known inline bytes receive a large fixed allowance; unknown or remote multimodal data is rejected.
  */
 export async function estimateModelContextTokens(messages: ModelMessage[], instructions: unknown, tools?: unknown, hermesAttachments = false): Promise<number> {
-  let total = estimateText(typeof instructions === "string" ? instructions : stableJson(instructions)) + 512;
-  if (tools !== undefined) total += await estimateToolDefinitions(tools) + 512;
-  for (const message of messages) {
-    total += 128;
-    if ("providerOptions" in message && message.providerOptions) total += estimateText(stableJson(message.providerOptions));
-    if (typeof message.content === "string") {
-      total += estimateText(message.content);
-      continue;
-    }
-    for (const part of message.content as unknown[]) total += estimatePart(part, hermesAttachments && message.role === "user");
-  }
-  return total;
+  const toolTokens = tools === undefined ? 0 : await estimateToolDefinitions(tools) + 512;
+  return messages.reduce((sum, message) => sum + estimateMessageTokens(message, hermesAttachments), estimateInstructions(instructions) + toolTokens);
 }
 
-/** Drops whole oldest user turns; the latest turn and every tool/approval exchange within a turn stay intact. */
+function estimateInstructions(instructions: unknown): number {
+  return estimateText(typeof instructions === "string" ? instructions : stableJson(instructions)) + 512;
+}
+
+function estimateMessageTokens(message: ModelMessage, hermesAttachments = false): number {
+  const framing = 128 + (message.providerOptions ? estimateText(stableJson(message.providerOptions)) : 0);
+  if (typeof message.content === "string") return framing + estimateText(message.content);
+  return message.content.reduce((sum, part) => sum + estimatePart(part, hermesAttachments && message.role === "user"), framing);
+}
+
+/** Keep the latest request and its protocol records. Only the prompt copy may contain result excerpts. */
 export async function compactModelContext(
   messages: ModelMessage[],
   options: { inputBudgetTokens: number; instructions: Instructions | undefined; tools?: unknown; omittedTurnsBefore?: number; hermesAttachments?: boolean },
 ): Promise<{ messages: ModelMessage[]; omittedTurns: number; notice?: string; instructions: Instructions | undefined; estimatedInputTokens: number }> {
-  const turns = splitTurns(messages);
-  const omittedTurnsBefore = options.omittedTurnsBefore ?? 0;
-  const buildPrompt = (omittedTurns: number) => instructionsWithContextNote(
-    options.instructions,
-    omittedTurns ? formatOmissionNotice(omittedTurns) : undefined,
-  );
-  if (!turns.length) {
-    const instructions = buildPrompt(omittedTurnsBefore);
-    const estimatedInputTokens = await estimateModelContextTokens([], instructions, options.tools);
-    if (estimatedInputTokens > options.inputBudgetTokens) throw new ContextBudgetError(STATIC_PROMPT_TOO_LARGE);
-    return { messages: [], omittedTurns: omittedTurnsBefore, instructions, estimatedInputTokens,
-      ...(omittedTurnsBefore ? { notice: formatOmissionNotice(omittedTurnsBefore) } : {}) };
+  const projected = messages.slice();
+  const originalCosts = messages.map(message => estimateMessageTokens(message, options.hermesAttachments));
+  const costs = originalCosts.slice();
+  let retainedTokens = costs.reduce((sum, cost) => sum + cost, 0);
+  let firstRetained = 0;
+  let omittedTurns = options.omittedTurnsBefore ?? 0;
+  const omissionNotice = () => omittedTurns ? formatOmissionNotice(omittedTurns) : undefined;
+  const toolTokens = options.tools === undefined ? 0 : await estimateToolDefinitions(options.tools) + 512;
+  const staticCost = () => toolTokens + estimateInstructions(instructionsWithContextNote(options.instructions, omissionNotice()));
+  let staticTokens = staticCost();
+  if (staticTokens > options.inputBudgetTokens) throw new ContextBudgetError(STATIC_PROMPT_TOO_LARGE);
+  const excess = () => retainedTokens + staticTokens - options.inputBudgetTokens;
+
+  // The newest tool batch may contain the only evidence for the next answer. Spend older results first.
+  const previewResults = (start: number, end: number) => {
+    for (let i = start; i < end && excess() > 0; i++) {
+      const message = projected[i];
+      if (message.role !== "tool") continue;
+      const content = message.content.map(part => {
+        if (part.type !== "tool-result" || excess() <= 0) return part;
+        const preview = previewToolResult(part, excess());
+        if (preview !== part) {
+          const saved = estimatePart(part, false) - estimatePart(preview, false);
+          costs[i] -= saved;
+          retainedTokens -= saved;
+        }
+        return preview;
+      });
+      if (content.some((part, j) => part !== message.content[j])) projected[i] = { ...message, content };
+    }
+  };
+  const pendingBatch = messages.findLastIndex(message => message.role === "assistant" || message.role === "user") + 1;
+  previewResults(0, pendingBatch);
+  for (let next = 1; next < messages.length && excess() > 0; next++) {
+    if (messages[next].role !== "user") continue;
+    while (firstRetained < next) retainedTokens -= costs[firstRetained++];
+    omittedTurns++;
+    staticTokens = staticCost();
   }
-  const retained = turns.slice();
-  const omittedTurns = () => omittedTurnsBefore + turns.length - retained.length;
-  const cost = async () => estimateModelContextTokens(retained.flat(), buildPrompt(omittedTurns()), options.tools, options.hermesAttachments);
-  while (retained.length > 1 && await cost() > options.inputBudgetTokens) retained.shift();
-  const estimatedInputTokens = await cost();
+  if (firstRetained > 0) {
+    // Eviction can free more than the deficit. Spend that space on the surviving evidence.
+    for (let i = firstRetained; i < pendingBatch; i++) {
+      retainedTokens += originalCosts[i] - costs[i];
+      costs[i] = originalCosts[i];
+      projected[i] = messages[i];
+    }
+    previewResults(firstRetained, pendingBatch);
+  }
+  previewResults(Math.max(firstRetained, pendingBatch), messages.length);
+
+  const estimatedInputTokens = retainedTokens + staticTokens;
   if (estimatedInputTokens > options.inputBudgetTokens) {
-    // Name the real cause when the tools and instructions alone don't fit: shortening the request can't help then.
-    if (await estimateModelContextTokens([], buildPrompt(omittedTurns()), options.tools) > options.inputBudgetTokens)
-      throw new ContextBudgetError(STATIC_PROMPT_TOO_LARGE);
+    if (staticTokens > options.inputBudgetTokens) throw new ContextBudgetError(STATIC_PROMPT_TOO_LARGE);
+    if (messages.slice(firstRetained).some(message => message.role === "tool"))
+      throw new ContextBudgetError("The current tool exchange exceeds this model's context budget. Try a smaller tool result or a model with a larger context window.");
     throw new ContextBudgetError("The latest turn is too large for this model's configured context budget. Shorten the request or increase the model context window.");
   }
-  const totalOmittedTurns = omittedTurns();
-  const instructions = buildPrompt(totalOmittedTurns);
+  const retained = projected.slice(firstRetained);
+  const previewed = retained.some((message, i) => message !== messages[firstRetained + i]);
+  const notice = [omissionNotice(), previewed ? "The model received excerpts of tool output to fit its context budget." : undefined].filter(Boolean).join(" ");
   return {
-    messages: retained.flat(),
-    omittedTurns: totalOmittedTurns,
-    instructions,
+    messages: retained,
+    omittedTurns,
+    instructions: instructionsWithContextNote(options.instructions, omissionNotice()),
     estimatedInputTokens,
-    ...(totalOmittedTurns ? { notice: formatOmissionNotice(totalOmittedTurns) } : {}),
+    ...(notice ? { notice } : {}),
   };
 }
 
@@ -100,16 +135,6 @@ export function resolveContextBudget(contextWindowTokens?: number | null, maxOut
     throw new ContextBudgetError("The model context window must be larger than its output token reserve.");
   }
   return { contextWindowTokens: contextWindow, outputReserveTokens: outputReserve, inputBudgetTokens: contextWindow - outputReserve };
-}
-
-function splitTurns(messages: ModelMessage[]): ModelMessage[][] {
-  const turns: ModelMessage[][] = [];
-  for (const message of messages) {
-    if (message.role === "user" && turns.at(-1)?.length) turns.push([]);
-    if (!turns.length) turns.push([]);
-    turns.at(-1)!.push(message);
-  }
-  return turns;
 }
 
 function estimatePart(value: unknown, hermesAttachment: boolean): number {
@@ -228,7 +253,7 @@ async function estimateToolDefinitions(tools: unknown): Promise<number> {
 }
 
 function estimateText(text: string): number {
-  return new TextEncoder().encode(text).byteLength;
+  return Buffer.byteLength(text, "utf8");
 }
 
 function stableJson(value: unknown): string {

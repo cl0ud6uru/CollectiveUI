@@ -1,4 +1,5 @@
 import { NativeRunBudgetError } from "@/lib/llm/run-budget-policy";
+import { resolveContextBudget } from "@/lib/agent/context-budget";
 import { tool, type UIMessageChunk } from "ai";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { newestNativeAttachments } from "@/lib/llm/providers/hermes/model";
@@ -217,6 +218,57 @@ describe("runTurn", () => {
     const [received] = newestNativeAttachments(model.doStreamCalls[0].prompt);
     expect(received.name).toBe("report.pdf");
     expect(received.contentBase64).toBe(original);
+  });
+
+  it("finishes a large tool result once, sends the model an excerpt, and saves the full output", async () => {
+    const url = "https://example.test/build-report";
+    const page = {
+      url,
+      title: "Build report",
+      content: ["Build started on runner 42", "Preparing the workspace.\n".repeat(480),
+        "Intermediate progress marker", "Running the build checks.\n".repeat(480), "Final status: build passed"].join("\n"),
+      truncated: false,
+    };
+    const execute = vi.fn(async () => page);
+    const tools = { fetch_url: tool({ inputSchema: z.object({ url: z.string() }), execute }) };
+    h.buildToolset.mockResolvedValue({ tools, skills: [], delegates: [], approval: () => undefined, warnings: [], close: h.close });
+    const call = { toolCallId: "fetch-1", toolName: "fetch_url" };
+    useModel([
+      streamOf([{ type: "tool-call", ...call, input: JSON.stringify({ url }) }, finish("tool-calls")]),
+      streamOf(reply("The build passed.")),
+    ]);
+    const { inputBudgetTokens } = resolveContextBudget();
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(inputBudgetTokens);
+    const prompt = "Did the build pass?";
+    const r = await turn({
+      bot: { id: "b1", maxSteps: 3 } as never,
+      history: [{ id: "req", role: "user", parts: [{ type: "text", text: prompt }] }],
+    });
+
+    expect(r.done.error).toBeUndefined();
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(model.doStreamCalls).toHaveLength(2);
+    const followup = model.doStreamCalls[1].prompt;
+    expect(followup.find(m => m.role === "user")?.content).toContainEqual(expect.objectContaining({ type: "text", text: prompt }));
+    expect(followup.find(m => m.role === "assistant")?.content).toContainEqual(
+      expect.objectContaining({ type: "tool-call", ...call, input: { url } }),
+    );
+    const returned = followup.find(m => m.role === "tool")?.content;
+    expect(returned).toHaveLength(1);
+    expect(returned?.[0]).toMatchObject({ type: "tool-result", ...call });
+    const preview = JSON.stringify(returned);
+    expect(preview).toContain("Build started on runner 42");
+    expect(preview).toContain("Final status: build passed");
+    expect(preview).not.toContain("Intermediate progress marker");
+    expect(preview).toMatch(/omitted/i);
+    expect(Buffer.byteLength(preview)).toBeLessThan(inputBudgetTokens);
+    expect(r.chunks.filter(c => c.type === "data-notice")).toEqual([
+      { type: "data-notice", data: { message: expect.stringMatching(/excerpt/i) }, transient: true },
+    ]);
+    expect(h.upsertMessage).toHaveBeenCalledWith("c1", expect.objectContaining({ parts: expect.arrayContaining([
+      expect.objectContaining({ type: "tool-fetch_url", toolCallId: call.toolCallId, state: "output-available", output: page }),
+      expect.objectContaining({ type: "text", text: "The build passed." }),
+    ]) }), "req", expect.anything(), expect.anything());
   });
 
   it("a model error chunk fails the turn: done.error is the text the chunk showed (never the provider's body)", async () => {
