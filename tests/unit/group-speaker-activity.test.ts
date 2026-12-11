@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { tool } from "ai";
 import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
 import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import { z } from "zod";
 import { finishPart, text } from "./helpers/run-streams";
 const f = vi.hoisted(() => ({ active: new Set<string>(), observed: [] as string[][], model: null as unknown,
   build: vi.fn(), close: vi.fn(), controller: null as AbortController | null }));
@@ -50,6 +52,25 @@ describe("real group orchestration with synthetic models", () => {
     expect(f.observed).toEqual([["researcher"], ["writer"]]); expect([...f.active]).toEqual([]);
     expect(chunks.flatMap(chunk => chunk.type === "data-speaker" && "data" in chunk ? [chunk.data] : [])).toMatchObject([{ botId: "researcher" }, { botId: "writer" }]);
     expect(f.close).toHaveBeenCalledTimes(2);
+  });
+  it("lets the group speaker finish after a large tool result and shows the context notice", async () => {
+    const tools = { read_log: tool({
+      inputSchema: z.object({}),
+      execute: async () => "Build log line.\n".repeat(1600) + "Final status: passed",
+      toModelOutput: ({ output }) => ({ type: "text", value: output }),
+    }) };
+    f.build.mockResolvedValue({ warnings: [], skills: [], tools, close: f.close });
+    model([
+      [{ type: "tool-call", toolCallId: "read-1", toolName: "read_log", input: "{}" }, finishPart("tool-calls")],
+      [...text("answer", "The build passed."), finishPart("stop")],
+    ]);
+    const chunks = await turn();
+    expect(f.observed).toEqual([["researcher"], ["researcher"]]);
+    expect(chunks.some(chunk => chunk.type === "data-bot-error")).toBe(false);
+    expect(chunks.filter(chunk => chunk.type === "data-notice")).toEqual([
+      { type: "data-notice", data: { message: expect.stringMatching(/excerpt/i) }, transient: true },
+    ]);
+    expect(chunks.flatMap(chunk => chunk.type === "text-delta" ? [chunk.delta] : []).join("")).toBe("The build passed.");
   });
   it("delivers an original PDF to the Hermes speaker under the default context budget", async () => {
     const original = Buffer.alloc(64 * 1024, 37).toString("base64");
