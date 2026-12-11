@@ -314,7 +314,7 @@ struct ChatView: View {
                 if let inlineError = model.inlineError {
                     InlineErrorView(text: inlineError)
                 }
-                if model.needsMessageStatusCheck && !model.isStreaming {
+                if (model.needsMessageStatusCheck || model.hasUnansweredGroupPrompt) && !model.isStreaming {
                     if model.isCheckingMessageStatus {
                         ProgressView("Checking message status…").font(.footnote)
                     } else {
@@ -322,7 +322,11 @@ struct ChatView: View {
                             .buttonStyle(.bordered).frame(minHeight: 44)
                     }
                     if model.canRetryOriginalMessage {
-                        Button("Retry original message") { model.retryOriginalMessage() }
+                        if model.hasUnansweredGroupPrompt {
+                            Text("Retrying the group reply could repeat an action a bot already took.")
+                                .font(.footnote).foregroundStyle(PortalTheme.muted)
+                        }
+                        Button(model.retryOriginalMessageTitle) { model.retryOriginalMessage() }
                             .buttonStyle(.bordered).frame(minHeight: 44)
                             .accessibilityHint("Retries the saved request without creating a duplicate message.")
                     }

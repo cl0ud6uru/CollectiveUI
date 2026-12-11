@@ -157,6 +157,7 @@ final class ChatModel {
     }
     private(set) var isCheckingMessageStatus = false
     private var confirmedMissingSubmission = false
+    private var unansweredGroupPrompt: UIMessage?
     @ObservationIgnored private var snapshotRequest = UUID()
     @ObservationIgnored private var submittedApproval = false
 
@@ -287,7 +288,17 @@ final class ChatModel {
     }
 
     var canRetryOriginalMessage: Bool {
-        sessionClient != nil && conversationState.persistenceIssue == nil && needsMessageStatusCheck && confirmedMissingSubmission && pendingDraft != nil && !isCheckingMessageStatus && !isStreaming && !isExecutingCommand && !isReadOnly && !isUnavailable
+        let canRetryMissing = needsMessageStatusCheck && confirmedMissingSubmission && pendingDraft != nil
+        return sessionClient != nil && conversationState.persistenceIssue == nil && (canRetryMissing || hasUnansweredGroupPrompt) && !isCheckingMessageStatus && !isStreaming && !isExecutingCommand && !isLoading && !isReadOnly && !isUnavailable
+    }
+
+    var hasUnansweredGroupPrompt: Bool {
+        guard let prompt = unansweredGroupPrompt else { return false }
+        return pendingDraft == nil || pendingDraft?.messageId == prompt.id
+    }
+
+    var retryOriginalMessageTitle: String {
+        hasUnansweredGroupPrompt ? String(localized: "Retry group reply") : String(localized: "Retry original message")
     }
 
     var showsTypingIndicator: Bool {
@@ -472,7 +483,8 @@ final class ChatModel {
         }
     }
 
-    private func apply(_ snapshot: ConversationSnapshot) {
+    private func apply(_ incoming: ConversationSnapshot) {
+        var snapshot = incoming
         loadError = nil
         isNew = false
         conversationState.isEstablished = true
@@ -492,6 +504,15 @@ final class ChatModel {
             ? "Hermes Team Bots are available in the web app. Use it for private chat, Admin mode and reviewing team updates."
             : snapshot.unavailableReason
         guard !isStreaming else { return }
+        unansweredGroupPrompt = nil
+        if isGroup, !snapshot.resume, snapshot.run == nil, let leaf = snapshot.initialLeafId,
+           let prompt = snapshot.initialRows.first(where: { $0.id == leaf && $0.message.role == .user }) {
+            if let reply = snapshot.initialRows.last(where: { $0.parentId == leaf && $0.message.role == .assistant }) {
+                snapshot.initialLeafId = reply.id
+            } else if !conversationState.stoppedReplies.contains(where: { $0.parentId == leaf }) {
+                unansweredGroupPrompt = prompt.message
+            }
+        }
         let isFirstTranscript = messages.isEmpty
         messages = conversationState.reconcileStoppedReplies(in: snapshot.displayedThread())
         hasDetachedReply = snapshot.resume && !conversationState.preventsResume(in: messages)
@@ -680,18 +701,36 @@ final class ChatModel {
     }
 
     func retryOriginalMessage() {
-        guard canRetryOriginalMessage, var pending = pendingDraft, let api = sessionClient else { return }
+        guard canRetryOriginalMessage else { return }
+        if hasUnansweredGroupPrompt, let promptId = unansweredGroupPrompt?.id {
+            Task {
+                // Another client may already have saved the answer. A fresh snapshot also
+                // verifies the selected branch before the server checks its recovery lease.
+                await checkMessageStatus()
+                guard isActive, canRetryOriginalMessage, let prompt = unansweredGroupPrompt, prompt.id == promptId else { return }
+                let pending = pendingDraft ?? PendingChatSubmission(messageId: prompt.id, text: "", attachments: [],
+                    body: .object(["conversationId": .string(conversationId), "message": prompt.toJSON()]))
+                retrySubmission(pending, recoverGroupReply: true)
+            }
+        } else if let pending = pendingDraft {
+            retrySubmission(pending, recoverGroupReply: false)
+        }
+    }
+
+    private func retrySubmission(_ original: PendingChatSubmission, recoverGroupReply: Bool) {
+        guard let api = sessionClient, var body = original.body.objectValue else { return }
+        var pending = original
+        if recoverGroupReply { body["recoverGroupReply"] = .bool(true) }
         pending.wasRetried = true
         pendingDraft = pending
         guard conversationState.flush() else { return }
-        confirmedMissingSubmission = false
         inlineError = nil
         if !messages.contains(where: { $0.id == pending.messageId }),
            let raw = pending.body["message"], let data = try? JSONEncoder().encode(raw),
            let message = try? JSONDecoder().decode(UIMessage.self, from: data) {
             messages.append(message)
         }
-        startStream(api.streamChat(body: pending.body), reducer: UIMessageStreamReducer(messageId: IDGenerator.make()), existingMessageId: nil)
+        startStream(api.streamChat(body: .object(body)), reducer: UIMessageStreamReducer(messageId: IDGenerator.make()), existingMessageId: nil)
     }
 
     func stop() {
@@ -824,6 +863,7 @@ final class ChatModel {
         isLoading = false
         needsMessageStatusCheck = true
         confirmedMissingSubmission = false
+        unansweredGroupPrompt = nil
         conversationState.flush()
         stopRequestedFor = nil
         isStopping = false
@@ -938,6 +978,7 @@ final class ChatModel {
         isCheckingMessageStatus = true
         needsMessageStatusCheck = true
         confirmedMissingSubmission = false
+        unansweredGroupPrompt = nil
         defer {
             isCheckingMessageStatus = false
             conversationState.flush()
