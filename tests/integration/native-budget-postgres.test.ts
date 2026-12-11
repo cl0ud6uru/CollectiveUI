@@ -279,6 +279,32 @@ describe.skipIf(!enabled)('required dedicated PostgreSQL native budget proof', (
     expect((await saved(setup.run.messageId)).parts).toContainEqual(expect.objectContaining({state:'output-denied',approval:expect.objectContaining({id:approval,approved:false})})); expect(await q.db.select().from(q.schema.memories)).toHaveLength(0); expect(calls).toHaveLength(1);
   }, 30000);
 
+  it('reaches an expired approval while another PostgreSQL session holds the oldest batch', async () => {
+    const { expireWaitingApprovals } = await import('@/lib/runs/sweeper');
+    const { getRun } = await import('@/lib/runs/state');
+    const native = { deadlineAt: 0, stepsUsed: 1, maxSteps: 2, sessionVersion: 0, taskIds: [] };
+    const ids = Array.from({ length: 21 }, (_, index) => `expiry-${index}`);
+    await q.db.insert(q.schema.conversations).values({ id: 'approval-chat', userId: 'owner' });
+    await q.db.insert(q.schema.messages).values(ids.map(id => ({ id, conversationId: 'approval-chat', role: 'assistant' as const,
+      parts: [{ type: 'tool-remember', state: 'approval-requested', toolCallId: 'call', input: {}, approval: { id: 'approval' } }] })));
+    await q.db.insert(q.schema.agentRuns).values(ids.map((id, index) => ({ id, userId: 'owner', conversationId: 'approval-chat',
+      messageId: id, status: 'waiting' as const, resumeState: { native }, updatedAt: new Date(index) })));
+
+    const lock = await q.pool.connect();
+    try {
+      await lock.query('BEGIN');
+      await lock.query('SELECT id FROM agent_runs WHERE id = ANY($1::text[]) FOR UPDATE', [ids.slice(0, 20)]);
+      await expireWaitingApprovals();
+      expect((await getRun(ids[20]))?.status).toBe('failed');
+      expect((await getRun(ids[0]))?.status).toBe('waiting');
+    } finally {
+      await lock.query('ROLLBACK');
+      lock.release();
+    }
+    await expireWaitingApprovals();
+    expect(await q.db.select().from(q.schema.toolCalls).where(eq(q.schema.toolCalls.status, 'denied'))).toHaveLength(ids.length);
+  });
+
   async function pausedChild() {
     const harness = await setupHarness(true); const { executeRun } = await import('@/lib/runs/execute'); const { getRun } = await import('@/lib/runs/state');
     provider({ tool: { name: 'ask_worker_worker', args: { task: 'Synthetic workspace task', mode: 'async' } } }, { tool: { name: 'workspace_bash', args: { command: 'printf synthetic' } } });

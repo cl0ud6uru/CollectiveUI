@@ -139,29 +139,34 @@ describe("durable routine Inbox notifications (production hooks with migrated PG
     expect(fixture.mail).not.toHaveBeenCalled();
   });
 
-  it("continues expiring later approvals when one audit write fails", async () => {
+  it("lets a second sweeper reach later approvals when an entire expiry batch fails", async () => {
     const native = { deadlineAt: Date.now() - 1, sessionVersion: 0, stepsUsed: 1, maxSteps: 2, taskIds: [] };
     await transition("waiting", 0);
     await db.update(schema.agentRuns).set({ resumeState: { native } }).where(eq(schema.agentRuns.id, "agent-run"));
-    await db.insert(schema.messages).values({ id: "blocked-message", conversationId: "chat", role: "assistant", parts: [
+    const ids = Array.from({ length: 20 }, (_, index) => `blocked-${index}`);
+    await db.insert(schema.messages).values(ids.map(id => ({ id, conversationId: "chat", role: "assistant" as const, parts: [
       { type: "tool-remember", state: "approval-requested", toolCallId: "call", input: {}, approval: { id: "approval" } },
-    ] });
-    await db.insert(schema.agentRuns).values({ id: "blocked-run", userId: "owner", conversationId: "chat", messageId: "blocked-message",
-      botId: "bot", appId: "model", status: "waiting", updatedAt: new Date(0), resumeState: { native } });
-    const blocked = async () => (await db.select().from(schema.agentRuns).where(eq(schema.agentRuns.id, "blocked-run")))[0];
+    ] })));
+    await db.insert(schema.agentRuns).values(ids.map(id => ({ id, userId: "owner", conversationId: "chat", messageId: id,
+      botId: "bot", appId: "model", status: "waiting" as const, updatedAt: new Date(0), resumeState: { native } })));
+    const waiting = () => db.select({ id: schema.agentRuns.id }).from(schema.agentRuns).where(eq(schema.agentRuns.status, "waiting"));
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    await fixture.client!.exec("ALTER TABLE tool_calls ADD CONSTRAINT reject_blocked_run CHECK (run_id <> 'blocked-run') NOT VALID");
+    await fixture.client!.exec("ALTER TABLE tool_calls ADD CONSTRAINT reject_blocked_run CHECK (run_id NOT LIKE 'blocked-%') NOT VALID");
     try {
+      await Promise.all([expireWaitingApprovals(), expireWaitingApprovals()]);
       await expireWaitingApprovals();
-      expect(log).toHaveBeenCalled();
-      expect((await blocked()).status).toBe("waiting");
       expect((await routine()).status).toBe("failed");
+      expect(await waiting()).toHaveLength(ids.length);
+      expect(log).toHaveBeenCalledTimes(ids.length);
     } finally {
       log.mockRestore();
       await fixture.client!.exec("ALTER TABLE tool_calls DROP CONSTRAINT reject_blocked_run");
     }
-    await expireWaitingApprovals();
-    expect((await blocked()).status).toBe("failed");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    try {
+      await expireWaitingApprovals();
+      expect(await waiting()).toHaveLength(0);
+    } finally { clock.mockRestore(); }
   });
 
   it.each(["failed", "cancelled", "interrupted"] as const)("recovers a %s outcome atomically without duplicate errors", async status => {

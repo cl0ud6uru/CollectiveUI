@@ -347,7 +347,9 @@ async function finishUnstartedRunTx(tx: Tx, cur: AgentRun, to: { status: "cancel
 /** No decision or tool execution is accepted once a native approval can no longer resume. */
 export async function expireNativeApprovalTx(tx: Tx, run: AgentRun) {
   if (run.status !== "waiting" || !nativeContinuationExhausted(run.resumeState as ResumeState | null)) return null;
-  const expired = await finishUnstartedRunTx(tx, run, { status: "failed", error: NATIVE_BUDGET_EXHAUSTED, deniedReason: NATIVE_BUDGET_EXHAUSTED });
+  const expired = await finishUnstartedRunTx(tx, run, run.cancelRequestedAt
+    ? { status: "cancelled" }
+    : { status: "failed", error: NATIVE_BUDGET_EXHAUSTED, deniedReason: NATIVE_BUDGET_EXHAUSTED });
   if (expired.message) {
     await logToolCalls({ runId: run.id, conversationId: run.conversationId, userId: run.userId, botId: run.botId }, expired.message, tx);
   }
@@ -357,7 +359,7 @@ export async function expireNativeApprovalTx(tx: Tx, run: AgentRun) {
 export async function afterNativeApprovalExpired(done: NonNullable<Awaited<ReturnType<typeof expireNativeApprovalTx>>>) {
   const { run, message } = done;
   // The sweeper also reconciles routine Inbox receipts and delegated parents after a lost hook.
-  await afterRunTransition(run, run.status, message, NATIVE_BUDGET_EXHAUSTED).catch(error =>
+  await afterRunTransition(run, run.status, message, run.error).catch(error =>
     console.error(`[runs] approval expiry hook failed for ${run.id}`, error),
   );
 }

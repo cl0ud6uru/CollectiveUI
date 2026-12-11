@@ -25,7 +25,9 @@ import { newUsageScope } from "@/lib/llm";
 import { upsertMessage } from "@/lib/chat/store";
 import { startAsyncDelegation, suspendForTasks, reconcileAsyncTasks } from "@/lib/delegation/async";
 import { answerTaskApproval, pendingTaskApprovals } from "@/lib/delegation/approvals";
-import { getRun } from "@/lib/runs/state";
+import { getRun, requestCancelTx } from "@/lib/runs/state";
+import { expireWaitingApprovals } from "@/lib/runs/sweeper";
+import type { ResumeState } from "@/lib/runs/types";
 import { executeRun } from "@/lib/runs/execute";
 import { continueRun, stopRuns } from "@/lib/runs/store";
 import { rebuildMessage, replayFilter } from "@/lib/runs/replay";
@@ -180,6 +182,23 @@ describe("durable native workspace approvals with embedded PostgreSQL and real e
   });
   it.each(["origin","task"])("cancels paused children when Stop is pressed in %s",async(where)=>{
     const {task}=await paused();await stopRuns(owner,where==="origin"?"origin":task.childConversationId!);await reconcileAsyncTasks();expect((await getRun(task.childRunId!))?.status).toBe("cancelled");expect(fixture.exec).not.toHaveBeenCalled();
+  });
+  it("keeps a parent's Stop when the approval sweeper finds the cancelled child past its deadline", async () => {
+    const { task } = await paused();
+    const child = (await getRun(task.childRunId!))!;
+    const native = (child.resumeState as ResumeState).native!;
+    await db.update(schema.agentRuns).set({ resumeState: { native: { ...native, deadlineAt: 0 } } }).where(eq(schema.agentRuns.id, child.id));
+    await db.transaction(tx => requestCancelTx(tx, task.parentRunId!));
+    await expireWaitingApprovals();
+
+    expect(await getRun(child.id)).toMatchObject({ status: "cancelled", error: null });
+    const [message] = await db.select().from(schema.messages).where(eq(schema.messages.id, child.messageId));
+    expect(message.parts).toContainEqual(expect.objectContaining({ state: "output-denied", approval: expect.objectContaining({ approved: false, reason: "Not answered." }) }));
+    expect(message.parts).not.toContainEqual(expect.objectContaining({ type: "data-run-error" }));
+    const closing = (await readEvents(child.id, child.lastSeq)).map(event => event.chunk);
+    expect(closing).toContainEqual({ type: "tool-output-denied", toolCallId: "command" });
+    expect(closing).not.toContainEqual(expect.objectContaining({ type: "error" }));
+    expect(fixture.exec).not.toHaveBeenCalled();
   });
   it("revokes pending requests when the delegation edge or owner session changes",async()=>{
     const {task,requests}=await paused();await db.delete(schema.botDelegates).where(and(eq(schema.botDelegates.botId,"queen"),eq(schema.botDelegates.delegateBotId,"bot")));
