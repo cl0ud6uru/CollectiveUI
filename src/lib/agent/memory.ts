@@ -9,7 +9,7 @@ import { learnedPreferences } from "./learning/store";
 import { loadMessageRows, partsToText, pathTo } from "@/lib/chat/store";
 import { withNonTeamLearning } from '@/lib/hermes-team/learning';
 import { getSetting } from "@/lib/settings";
-import { hasUnapprovedMemoryWrite, memoryConsentRequired } from "./memory-consent";
+import { hasUnapprovedMemoryWrite, memoryConsentRequired, personalLearningPath } from "./memory-consent";
 
 export type MemoryRow = { id: string; content: string; pinned: boolean; botId: string | null };
 
@@ -109,7 +109,7 @@ async function extractMemoryBatch(conversationId: string, through?: number) {
         (await getSetting("tools", q)).learningRequireApproval !== true &&
         !hasUnapprovedMemoryWrite(await loadMessageRows(conversationId, q));
       if (hasUnapprovedMemoryWrite(rows) || !(await mayExtract())) return noMemoryWork;
-      const path = pathTo(rows, conv.currentLeafId);
+      const path = await personalLearningPath(conv, pathTo(rows, conv.currentLeafId), q);
       const since = conv.memoryProcessedAt?.getTime() ?? 0;
       const pending = path.map((message, index) => ({ message, index }))
         .filter(({ message }) => message.role === "user" && message.createdAt.getTime() > since &&
