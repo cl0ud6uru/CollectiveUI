@@ -12,6 +12,7 @@ import { resolveTurnTarget } from "@/lib/agent/target";
 import type { Principal } from "@/lib/auth/groups";
 import { getAccessibleModel, getUsableBot, HttpError } from "@/lib/authz";
 import { insertMessage, loadMessageRows, pathTo, rowToUIMessage, setCurrentLeaf, type PortalUIMessage } from "@/lib/chat/store";
+import { newGroupReplyAttempt, reclaimGroupReply, releaseGroupReply, type GroupReplyAttempt } from "@/lib/chat/group-reply-attempt";
 import { CLIENT_ID_RE } from "@/lib/ids";
 import { sseResponse } from "@/lib/runs/sse";
 import { RunBusyError, runOfMessage } from "@/lib/runs/state";
@@ -44,6 +45,7 @@ const Body = z.object({
   parentId: z.string().nullable().optional(),
   nativeSearchMode: z.enum(["off", "auto"]).nullable().optional(),
   regenerate: z.boolean().optional(),
+  recoverGroupReply: z.boolean().optional(),
   literalSlash: z.boolean().optional(),
   replyTo: z.object({ messageId: z.string().regex(CLIENT_ID_RE), speakerIndex: z.number().int().min(0).max(10000).optional() }).strict().optional(),
   message: z
@@ -102,33 +104,51 @@ async function groupTurn(req: Request, p: Principal, conv: Conversation, body: B
   if (body.parentId) rows = await waitForRow(conv.id, body.parentId, rows);
   const byId = new Map(rows.map((r) => [r.id, r]));
   let history: PortalUIMessage[];
-  if (body.message?.role === "user") {
+  let replaceLeafId: string | null | undefined;
+  let attempt: GroupReplyAttempt | undefined;
+  if (body.recoverGroupReply && body.message?.role === "user") {
+    if (!byId.has(body.message.id)) throw new HttpError(409, "Group prompt changed. Retry to check again.");
+    const recovery = newGroupReplyAttempt(body.message.id);
+    await db.transaction(tx => reclaimGroupReply(tx, conv.id, recovery));
+    attempt = recovery;
+    history = pathTo(rows, body.message.id).map(rowToUIMessage);
+  } else if (body.message?.role === "user") {
     const parentId = body.parentId ?? null;
     if (parentId && !byId.has(parentId)) throw new HttpError(400, "Unknown parent message");
     if (byId.has(body.message.id)) throw new HttpError(409, "Duplicate message id");
     const userMsg = await userMessageOf(body.message);
     if (body.replyTo) userMsg.metadata!.replyTo = resolveReplyReference(rows, conv.id, parentId, body.replyTo, "Group", new Set(members.map(member => member.bot.id)));
+    attempt = newGroupReplyAttempt(userMsg.id);
+    const trackedMessage = { ...userMsg, metadata: { ...userMsg.metadata, groupReplyAttempt: attempt } };
     await db.transaction(async tx => {
-      await insertMessage(conv.id, userMsg, parentId, {}, tx);
+      await insertMessage(conv.id, trackedMessage, parentId, {}, tx);
       await setCurrentLeaf(conv.id, userMsg.id, {}, tx);
     });
     history = [...pathTo(rows, parentId).map(rowToUIMessage), userMsg];
   } else if (body.regenerate && body.parentId) {
     const parent = byId.get(body.parentId);
     if (!parent || parent.role !== "user") throw new HttpError(400, "Can only regenerate a reply to a user message");
-    await setCurrentLeaf(conv.id, parent.id);
+    replaceLeafId = conv.currentLeafId;
     history = pathTo(rows, parent.id).map(rowToUIMessage);
   } else {
     throw new HttpError(400, "Nothing to do");
   }
-  return createUIMessageStreamResponse({
-    stream: await runGroupTurn({ principal: p, conversation: conv, members, history, abortSignal: req.signal }),
-  });
+  const abortSignal = attempt
+    ? AbortSignal.any([req.signal, AbortSignal.timeout(Math.max(1, attempt.deadline - Date.now()))]) : req.signal;
+  try {
+    return createUIMessageStreamResponse({
+      stream: await runGroupTurn({ principal: p, conversation: conv, members, history, replaceLeafId, attempt, abortSignal }),
+    });
+  } catch (err) {
+    if (attempt) await releaseGroupReply(attempt);
+    throw err;
+  }
 }
 
 export async function POST(req: Request) {
   let body: Body | undefined;
   let approvalConversationId: string | undefined;
+  let savedConversationId: string | undefined;
   try {
     const p = await requirePrincipal();
     assertMutationRequest(req);
@@ -162,6 +182,7 @@ export async function POST(req: Request) {
       if (!conv) throw new HttpError(409, "Conversation id already in use");
     }
 
+    savedConversationId = conv.id;
     if (conv.source === "delegation") throw new HttpError(409, "Delegated tasks are read-only. Start a separate chat to follow up.");
     if (conv.isGroup) return await groupTurn(req, p, conv, body);
 
@@ -209,7 +230,7 @@ export async function POST(req: Request) {
       if (!body?.regenerate && body?.message?.role === "user") {
         try {
           const [saved] = await db.select({ id: messages.id }).from(messages).where(eq(messages.id, body.message.id)).limit(1);
-          if (!saved) return Response.json({ error, unsavedMessageId: body.message.id }, { status });
+          if (!saved) return Response.json({ error, unsavedMessageId: body.message.id, savedConversationId }, { status });
         } catch { /* Database uncertainty: retain the message until the user reloads. */ }
       }
       if (approvalConversationId && body?.message?.role === "assistant" && [400, 404, 409, 429].includes(status)) {

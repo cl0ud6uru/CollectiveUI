@@ -5,6 +5,8 @@ import { jsonbSafe } from "@/lib/jsonb";
 import { conversations, messages, type Message } from "@/db/schema";
 
 export type MessageMeta = {
+  /** A copied transcript is historical context, regardless of who shared it. */
+  inheritedFromSharedChat?: boolean;
   voiceSessionId?: string;
   voiceFingerprint?: string;
   replyTo?: import("./reply").ReplyContext;
@@ -27,11 +29,13 @@ export type MessageMeta = {
 export type PortalUIMessage = UIMessage<MessageMeta>;
 
 export function rowToUIMessage(row: Message): PortalUIMessage {
+  const { groupReplyAttempt: _attempt, ...metadata } = row.metadata ?? {};
+  void _attempt;
   return {
     id: row.id,
     role: row.role,
     parts: row.parts as PortalUIMessage["parts"],
-    metadata: { ...(row.metadata as MessageMeta | null), createdAt: row.createdAt.getTime() },
+    metadata: { ...(metadata as MessageMeta), createdAt: row.createdAt.getTime() },
   };
 }
 

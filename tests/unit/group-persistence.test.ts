@@ -44,6 +44,21 @@ describe("group tool audit persistence", () => {
       expect(state.rows).toEqual([{ current_leaf_id: expected }]);
     },
   );
+  it.each([
+    { selected: "previous-answer", text: "", expected: "previous-answer" },
+    { selected: "previous-answer", text: "Replacement", expected: "regenerated" },
+    { selected: "other-branch", text: "Replacement", expected: "other-branch" },
+  ])("regenerates from the previous answer without losing the selected branch ($expected)", async ({ selected, text, expected }) => {
+    await f.engine!.query("UPDATE conversations SET current_leaf_id = 'previous-answer' WHERE id = 'chat'");
+    await runGroupTurn({ principal: { user: { id: "alice" } }, conversation: { id: "chat" }, members: [],
+      history: [{ id: "question", role: "user", parts: [{ type: "text", text: "Hello" }] }],
+      replaceLeafId: "previous-answer",
+    } as never);
+    await f.engine!.query("UPDATE conversations SET current_leaf_id = $1 WHERE id = 'chat'", [selected]);
+    await f.onEnd!({ responseMessage: { id: "regenerated", role: "assistant", parts: text ? [{ type: "text", text }] : [] } });
+    const state = await f.engine!.query("SELECT current_leaf_id FROM conversations WHERE id = 'chat'");
+    expect(state.rows).toEqual([{ current_leaf_id: expected }]);
+  });
   it("commits group tool input/output containing NULs and lone surrogates to PostgreSQL JSONB", async () => {
     await runGroupTurn({ principal: { user: { id: "alice" } }, conversation: { id: "chat" }, members: [], history: [] } as never);
     const message: PortalUIMessage = { id: "answer", role: "assistant", parts: [

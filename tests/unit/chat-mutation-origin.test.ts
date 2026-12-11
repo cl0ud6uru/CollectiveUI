@@ -153,7 +153,7 @@ it("does not return approval contents if target authorization fails", async () =
   expect(f.select).toHaveBeenCalledTimes(1);
 });
 
-it("selects the regenerated group prompt before its reply can complete", async () => {
+it("keeps the current group answer selected when regeneration stops before producing a reply", async () => {
   const { loadGroupMembers, runGroupTurn } = await import("@/lib/agent/group");
   const { pathTo, setCurrentLeaf } = await import("@/lib/chat/store");
   const group = { ...conv, isGroup: true, currentLeafId: "previousAnswer" };
@@ -162,8 +162,9 @@ it("selects the regenerated group prompt before its reply can complete", async (
   f.rows.mockResolvedValueOnce([parent]);
   vi.mocked(loadGroupMembers).mockResolvedValueOnce([{ bot: {}, app: {} }] as never);
   vi.mocked(pathTo).mockReturnValueOnce([parent] as never);
-  vi.mocked(runGroupTurn).mockImplementationOnce(async () => {
-    expect(setCurrentLeaf).toHaveBeenCalledWith(conversationId, parent.id);
+  vi.mocked(runGroupTurn).mockImplementationOnce(async opts => {
+    expect(opts.replaceLeafId).toBe(group.currentLeafId);
+    expect(setCurrentLeaf).not.toHaveBeenCalled();
     return new ReadableStream({ start(controller) { controller.close(); } });
   });
   const response = await chat(new Request(portal + "/api/chat", { method: "POST",
@@ -173,4 +174,15 @@ it("selects the regenerated group prompt before its reply can complete", async (
   expect(response.status).toBe(200);
   expect(runGroupTurn).toHaveBeenCalledOnce();
   await response.text();
+});
+
+it("identifies an owned conversation that survives rejection of its first prompt", async () => {
+  f.select.mockReturnValueOnce({ from: () => ({ where: async () => [conv] }) })
+    .mockReturnValueOnce({ from: () => ({ where: () => ({ limit: async () => [] }) }) });
+  f.start.mockRejectedValueOnce(new HttpError(429, "Concurrent run limit reached"));
+  const route = routes.find(route => route.name === "chat")!;
+  const response = await chat(request(route));
+  expect(response.status).toBe(429);
+  expect(await response.json()).toEqual({ error: "Concurrent run limit reached",
+    unsavedMessageId: "messageOrigin123", savedConversationId: conversationId });
 });

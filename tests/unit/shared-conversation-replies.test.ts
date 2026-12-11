@@ -49,7 +49,7 @@ async function sharedChat(group = false) {
     { id: questionId, conversationId: conversation.id, role: "user", parts: [{ type: "text", text: "Original question" }] },
     { id: answerId, conversationId: conversation.id, parentId: questionId, role: "assistant", parts: [{ type: "text", text: "Original answer" }] },
     { id: quoteId, conversationId: conversation.id, parentId: answerId, role: "user", parts: [{ type: "text", text: "Follow-up" }],
-      metadata: { model: "fixture", replayKey: "private-account-key", replyTo: { messageId: answerId, author: "Synthetic model", excerpt: "Original answer" } } },
+      metadata: { model: "fixture", replayKey: "private-account-key", groupReplyAttempt: { promptId: quoteId, id: "source-request", deadline: 1234 }, replyTo: { messageId: answerId, author: "Synthetic model", excerpt: "Original answer" } } },
   ]);
   await db.insert(schema.sharedLinks).values({ id: token, conversationId: conversation.id, createdBy: "bob", cutoffMessageId: quoteId });
   return { conversation, questionId, answerId, quoteId, token };
@@ -66,6 +66,7 @@ describe("shared conversation reply copies through production actions and routes
     expect(reply.messageId).not.toBe(source.answerId);
     expect(quote.metadata).toMatchObject({ model: "fixture", replyTo: { excerpt: "Original answer" } });
     expect(quote.metadata).not.toHaveProperty("replayKey");
+    expect(quote.metadata).not.toHaveProperty("groupReplyAttempt");
     expect(resolveReplyReference(copies, copyId, quote.parentId, reply, "Synthetic model")).toMatchObject(reply);
 
     // Both web reloads and native clients use this snapshot route.
@@ -121,6 +122,6 @@ describe("shared conversation reply copies through production actions and routes
     const copyId = await continueSharedConversation(source.token);
     const copies = await db.select().from(schema.messages).where(eq(schema.messages.conversationId, copyId));
     const quote = copies.find(row => row.parentId && row.role === "user")!;
-    expect(quote.metadata).toEqual({ model: "fixture" });
+    expect(quote.metadata).toEqual({ model: "fixture", inheritedFromSharedChat: true });
   });
 });

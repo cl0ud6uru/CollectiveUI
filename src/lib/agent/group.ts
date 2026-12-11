@@ -33,6 +33,7 @@ import { resolveAttachmentsForModel } from "./prepare";
 import { compactModelContext, resolveContextBudget } from "./context-budget";
 import { toolStatus } from "./persist";
 import { buildToolset } from "./toolset";
+import { releaseGroupReply, type GroupReplyAttempt } from "@/lib/chat/group-reply-attempt";
 import { beginGroupBotWork } from "@/lib/chat/group-bot-work";
 
 /** Max bot replies per user message, so handoffs can't loop forever. */
@@ -133,6 +134,9 @@ export async function runGroupTurn(opts: {
   conversation: Conversation;
   members: GroupMember[];
   history: PortalUIMessage[];
+  attempt?: GroupReplyAttempt;
+  /** The selected branch when regenerating. Keep it visible until a replacement is saved. */
+  replaceLeafId?: string | null;
   abortSignal?: AbortSignal;
 }) {
   const { principal, conversation, members, history } = opts;
@@ -306,8 +310,9 @@ export async function runGroupTurn(opts: {
     onEnd: async ({ responseMessage }) => {
       try {
         await Promise.allSettled(usageScope.pending);
-        if (!responseMessage.parts.length) return;
         await db.transaction(async tx => {
+        if (opts.attempt && !(await releaseGroupReply(opts.attempt, tx))) return;
+        if (!responseMessage.parts.length) return;
         await receiveGroupResults(tx, principal.user.id, conversation.id, responseMessage);
         await insertMessage(conversation.id, responseMessage, parentId, {
           model: "group",
@@ -317,7 +322,8 @@ export async function runGroupTurn(opts: {
           // who paid for each call is in usage_events. A non-null value marks the row as ledger-era (src/lib/usage.ts).
           billingSource: "org",
         }, tx);
-        await setCurrentLeaf(conversation.id, responseMessage.id, { onlyFrom: [parentId ?? responseMessage.id] }, tx);
+        const selectedLeaf = opts.replaceLeafId === undefined ? parentId : opts.replaceLeafId;
+        await setCurrentLeaf(conversation.id, responseMessage.id, { onlyFrom: [selectedLeaf ?? responseMessage.id] }, tx);
         await tx.update(conversations).set({ updatedAt: sql`now()` }).where(eq(conversations.id, conversation.id));
         // Audit tool calls, attributed to the bot that was speaking.
         let speaker: string | null = null;
@@ -346,6 +352,8 @@ export async function runGroupTurn(opts: {
         });
       } catch (err) {
         nativeErrorText(err);
+        // An unsuccessful transaction left the prompt unanswered. Let an explicit retry claim it.
+        if (opts.attempt) await releaseGroupReply(opts.attempt).catch(nativeErrorText);
       }
     },
   });

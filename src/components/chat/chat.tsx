@@ -314,12 +314,13 @@ export function Chat({
   const rejectedDraft = useRef<{ messageId: string; text: string; files: UploadedFile[]; reply?: ReplyContext; mention: string | null } | null>(null);
   useEffect(() => {
     if (!error) return;
-    let body: { unsavedMessageId?: unknown; approvalState?: { messageId?: unknown; parts?: PortalUIMessage["parts"] } } | null = null;
+    let body: { unsavedMessageId?: unknown; savedConversationId?: unknown; approvalState?: { messageId?: unknown; parts?: PortalUIMessage["parts"] } } | null = null;
     try {
       body = JSON.parse(error.message);
     } catch {}
     const last = messages.at(-1);
     if (last?.role === "user" && body?.unsavedMessageId === last.id) {
+      if (body.savedConversationId === conversationId) setPersisted(true);
       rejectedSubmissionId.current = last.id;
       // A literal slash message has already been unescaped in the transcript. Restore the composer input.
       const draft = submittedDraft.current?.messageId === last.id ? submittedDraft.current : null;
@@ -331,7 +332,7 @@ export function Chat({
       setMessages([...messages.slice(0, -1), { ...last, parts: body.approvalState.parts }]);
     } else return;
     clearError();
-  }, [error, messages, setMessages, clearError]);
+  }, [error, messages, setMessages, clearError, conversationId]);
 
   // Restore only after removing the unsaved message. Keep the complete rejected submission
   // alongside any newer text or files the user added while admission was in flight.
@@ -367,6 +368,8 @@ export function Chat({
   // A partial assistant reply already proves the prompt was admitted. Keep its normal quote and regenerate actions.
   const retryAdmission = status === "error" && failedAdmission?.kind === "message" &&
     failedMessage?.role === "user" && failedMessage.id === failedAdmission.messageId ? failedAdmission : null;
+  const savedGroupPrompt = status === "ready" && target?.kind === "group" && failedMessage?.role === "user"
+    && stored.has(failedMessage.id) && !branches.siblings(failedMessage.id).some(child => tree.get(child.id)?.message.role === "assistant");
 
   const streamingBusy = status === "submitted" || status === "streaming";
   const voiceSyncVersion = useRef(0);
@@ -612,7 +615,7 @@ export function Chat({
   }
   async function send(text: string, files: UploadedFile[], selectedReply = replyTo, ownedMention = composerRef.current?.getReplyMention() ?? null): Promise<boolean> {
     if (searchPendingRef.current) return false;
-    if (stopState !== "idle" || retryAdmission) return false;
+    if (stopState !== "idle" || retryAdmission || retryController.current) return false;
     if (!target || unavailable) { toast.error("Pick a model or bot first"); return false; }
     const parsed = parseHermesInput(text);
     const localFresh = target.kind === "bot" && parsed.kind === "command" && ["new", "reset"].includes(parsed.name);
@@ -636,7 +639,7 @@ export function Chat({
 
   async function retryReply() {
     if (retryController.current || searchPendingRef.current || stopTarget.current) return;
-    if (!retryAdmission || !failedMessage) {
+    if ((!retryAdmission && !savedGroupPrompt) || !failedMessage) {
       cancelReply();
       await regenerate({ body: targetBody });
       return;
@@ -644,6 +647,7 @@ export function Chat({
 
     // A disconnected POST might already have committed. Check the server before deciding
     // whether to reattach to the saved turn or repeat the exact same message identity.
+    const requestBody = retryAdmission?.body ?? targetBody;
     const controller = new AbortController();
     retryController.current = controller;
     setCheckingRetry(true);
@@ -652,19 +656,29 @@ export function Chat({
       if (!response.ok && !(isNew && response.status === 404)) throw new Error("Could not check whether your message was saved. Try again when connected.");
       const snapshot: ConversationSnapshot | null = response.ok ? await response.json() : null;
       if (controller.signal.aborted) return;
+      if (snapshot) setPersisted(true);
       if (snapshot?.initialRows.some(row => row.id === failedMessage.id)) {
-        setPersisted(true);
         const rows = new Map(snapshot.initialRows.map(row => [row.id, row]));
+        const savedGroupReply = target?.kind === "group" && snapshot.initialLeafId === failedMessage.id
+          ? snapshot.initialRows.findLast(row => row.parentId === failedMessage.id && row.message.role === "assistant")
+          : undefined;
         setStored(rows);
-        setMessages(pathTo(rows, snapshot.initialLeafId).map(row => row.message));
+        setMessages(pathTo(rows, savedGroupReply?.id ?? snapshot.initialLeafId).map(row => row.message));
         clearError();
         if (snapshot.resume) await resumeStream();
-        else if (!snapshot.run && target?.kind !== "group" && snapshot.initialLeafId === failedMessage.id) {
-          // Queue dispatch can fail after the prompt commits. Retry that saved direct prompt.
-          await regenerate({ messageId: failedMessage.id, body: retryAdmission.body });
+        else if (!snapshot.run && !savedGroupReply && snapshot.initialLeafId === failedMessage.id) {
+          if (target?.kind === "group") {
+            // Group replies run inside the request. Ask the server to reclaim the prompt only if its owner has settled.
+            await sendMessage({ ...failedMessage, messageId: failedMessage.id }, { body: { ...requestBody, recoverGroupReply: true } });
+          } else {
+            // Queue dispatch can fail after a direct prompt commits.
+            await regenerate({ messageId: failedMessage.id, body: requestBody });
+          }
         }
+      } else if (retryAdmission) {
+        await sendMessage({ ...failedMessage, messageId: failedMessage.id }, { body: requestBody });
       } else {
-        await sendMessage({ ...failedMessage, messageId: failedMessage.id }, { body: retryAdmission.body });
+        throw new Error("The saved group prompt changed. Reload this conversation.");
       }
     } catch (cause) {
       if (!controller.signal.aborted) toast.error(cause instanceof Error ? cause.message : "Could not check message status.");
@@ -942,9 +956,18 @@ export function Chat({
                     indented={target?.kind === "bot" && messages.at(-1)?.role === "assistant" && hasContent(messages.at(-1)!)} />
                 )}
                 {!bubbles && status === "submitted" && messages[messages.length - 1]?.role === "user" && <span className="streaming-dot" />}
+                {savedGroupPrompt && !unavailable && (
+                  <div className="rounded-2xl border border-border p-3 text-sm">
+                    The group has no saved reply yet. Retrying may repeat tool actions the group already completed.{" "}
+                    <button disabled={searchPending || checkingRetry || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => void retryReply()}>
+                      Recover group reply
+                    </button>
+                  </div>
+                )}
                 {error && status === "error" && (
                   <div role="alert" className="rounded-2xl border border-danger/30 bg-danger/5 p-3 text-sm text-danger">
                     {errorText(error)}{" "}
+                    {retryAdmission && target?.kind === "group" && <span>If the reply was lost, retrying may repeat tool actions already completed by the group. </span>}
                     {/Connected accounts/.test(errorText(error)) && (
                       <Link href="/settings?tab=connected-accounts" className="mr-2 underline">
                         Open settings
@@ -985,7 +1008,7 @@ export function Chat({
                 voiceActive={voiceActive}
                 busy={busy}
                 stopping={stopState === "pending"}
-                sendDisabled={stopState !== "idle" || !!retryAdmission}
+                sendDisabled={stopState !== "idle" || !!retryAdmission || checkingRetry}
                 disabled={!target || unavailable || searchPending}
                 skills={skills}
                 hermesCommands={hermesCommands}
