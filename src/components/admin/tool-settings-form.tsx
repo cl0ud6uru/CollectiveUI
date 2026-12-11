@@ -111,7 +111,7 @@ export function ToolSettingsForm({
           </Field>
         )}
         {s.webSearch.provider === "brave" && (
-          <Field label="API key" hint={s.webSearch.hasKey ? "A key is stored; leave blank to keep it." : undefined}>
+          <Field label="API key" hint={initial.webSearch.hasKey ? "A key is stored; leave blank to keep it." : "Enter a Brave Search API key."}>
             <Input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="off" />
           </Field>
         )}
@@ -174,7 +174,7 @@ export function ToolSettingsForm({
                 disabledTools: s.disabledTools,
                 enforcedApproval: lines(enforced),
                 fetchAllowlist: lines(allow),
-                webSearch: { provider: s.webSearch.provider, url: s.webSearch.url, apiKey: apiKey || undefined },
+                webSearch: { provider: s.webSearch.provider, url: s.webSearch.url, apiKey: s.webSearch.provider === "brave" ? apiKey : undefined },
                 nativeSearch: { ...native, allowedDomains: lines(domains) },
                 maxStepsCap: s.maxStepsCap,
                 botCreation: s.botCreation,
@@ -185,6 +185,7 @@ export function ToolSettingsForm({
                 learningMaintenanceEnabled: s.learningMaintenanceEnabled !== false,
                 learningConsolidationEnabled: s.learningConsolidationEnabled === true,
               });
+              setApiKey(current => current === apiKey ? "" : current);
               toast.success("Saved");
               router.refresh();
             } catch (err) {

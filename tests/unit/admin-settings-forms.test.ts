@@ -132,6 +132,39 @@ describe("admin learning policy round trips", () => {
   });
 });
 
+describe("admin web search credentials", () => {
+  it("requires a new Brave key after disabling search and saving on the same page", async () => {
+    fixture.settings.webSearch = { provider: "brave", apiKeyEnc: "stored-key" };
+    const form = async () => find(await AdminToolsPage(), node => node.type === ToolSettingsForm);
+    const initial = await form();
+    const render = componentRenderer(initial);
+    const provider = (tree: ReactNode) => find(tree, node => node.props["aria-label"] === "Web search provider");
+    const keyField = (tree: ReactNode) => find(tree, node => node.props.label === "API key");
+    const password = (tree: ReactNode) => find(keyField(tree), node => node.props.type === "password");
+
+    expect(keyField(render()).props.hint).toContain("leave blank to keep it");
+    change(password(render()), "unused-draft");
+    change(provider(render()), "none");
+    await click(button(render(), "Save changes"));
+    expect(fixture.settings.webSearch.provider).toBe("none");
+    expect(fixture.save).toHaveBeenLastCalledWith(expect.objectContaining({
+      webSearch: expect.objectContaining({ apiKey: undefined }),
+    }));
+    expect(fixture.refresh).toHaveBeenCalled();
+
+    const disabled = (await form()).props;
+    change(provider(render(disabled)), "brave");
+    expect(keyField(render(disabled)).props.hint).toBe("Enter a Brave Search API key.");
+    expect(password(render(disabled)).props.value).toBe("");
+    change(password(render(disabled)), "replacement-key");
+    await click(button(render(disabled), "Save changes"));
+    expect(fixture.save).toHaveBeenLastCalledWith(expect.objectContaining({
+      webSearch: expect.objectContaining({ provider: "brave", apiKey: "replacement-key" }),
+    }));
+    expect(password(render(disabled)).props.value).toBe("");
+  });
+});
+
 const server: McpServerView = {
   id: "mcp", name: "Directory", description: "Saved description", url: "https://directory.example/mcp",
   transport: "http", hasHeaders: false, isPublic: true, groupIds: [], status: "draft", trust: "untrusted",

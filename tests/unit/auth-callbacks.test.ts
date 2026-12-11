@@ -8,7 +8,7 @@ vi.mock("next-auth", () => {
 vi.mock("@/lib/auth/groups", () => ({ syncUserOnSignIn: mocks.sync }));
 vi.mock("@/lib/auth/entra", () => ({ fetchEntraGroupsViaGraph: mocks.groups, saveEntraTokens: mocks.save }));
 vi.mock("@/lib/auth/session-state", async original => ({ ...await original<object>(), sessionState: mocks.state }));
-afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 async function config() {
   vi.resetModules();
   vi.stubEnv("AUTH_ENTRA_ENABLED", "true"); vi.stubEnv("AUTH_MICROSOFT_ENTRA_ID_ID", "synthetic-fixture-client");
@@ -22,8 +22,27 @@ async function config() {
 describe("Auth.js callback provider regressions", () => {
   it("keeps Entra sync, group overage and token persistence in the directory identity; session exposes no credentials", async () => {
     const c = await config();
+    const entra = await vi.importActual<typeof import("@/lib/auth/entra")>("@/lib/auth/entra");
+    mocks.groups.mockImplementationOnce(entra.fetchEntraGroupsViaGraph);
+    const groupEndpoint = "https://graph.microsoft.com/v1.0/me/transitiveMemberOf/microsoft.graph.group";
+    const nextPage = groupEndpoint + "?$skiptoken=fixture-page";
+    const graph = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ value: [{ id: "first-group" }], "@odata.nextLink": nextPage }))
+      .mockResolvedValueOnce(Response.json({ value: [{ id: "second-group" }] }));
+    vi.stubGlobal("fetch", graph);
     const token = await c.callbacks!.jwt!({ token: {}, user: { id: "oidc-user" }, account: { provider: "microsoft-entra-id", access_token: "synthetic-token" }, profile: { preferred_username: "SAME@example.invalid", name: "Directory Fixture", email: "same@example.invalid", _claim_names: { groups: "source" } } } as never);
-    expect(mocks.sync).toHaveBeenCalledWith(expect.objectContaining({ upn: "same@example.invalid", source: "entra", groups: [{ externalId: "fixture-group" }] }));
+    expect(graph).toHaveBeenCalledTimes(2);
+    const first = new URL(String(graph.mock.calls[0][0]));
+    expect(first.origin + first.pathname).toBe(groupEndpoint);
+    expect(first.searchParams.get("$count")).toBe("true");
+    expect(graph.mock.calls[1][0]).toBe(nextPage);
+    for (const [, options] of graph.mock.calls) {
+      const headers = new Headers(options?.headers);
+      expect(headers.get("Authorization")).toBe("Bearer synthetic-token");
+      expect(headers.get("ConsistencyLevel")).toBe("eventual");
+    }
+    expect(mocks.sync).toHaveBeenCalledWith(expect.objectContaining({ upn: "same@example.invalid", source: "entra",
+      groups: [{ externalId: "first-group" }, { externalId: "second-group" }] }));
     expect(mocks.save).toHaveBeenCalledWith("directory-id", expect.objectContaining({ access_token: "synthetic-token" }));
     expect(mocks.state).toHaveBeenCalledWith("directory-id", 7, "microsoft-entra-id");
     const session = await c.callbacks!.session!({ session: { user: {}, expires: "fixture" }, token } as never);
