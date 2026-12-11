@@ -1,5 +1,5 @@
 import { createCipheriv, randomBytes } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // Integration: needs DATABASE_URL pointing at a migrated database. Skipped otherwise.
@@ -102,4 +102,63 @@ run("rewrapAllSecrets (integration)", () => {
     const code = await generate({ secret: active.secret });
     expect(await checkTotp(enrolled.totpSecretEnc!, userId, code, enrolled.totpLastStep!)).toBeGreaterThan(1);
   });
+
+  it("allows native grant admission to commit its actor foreign key while rotation waits on the connection", async ({ onTestFinished }) => {
+    const { Client } = await import("pg");
+    const { drizzle } = await import("drizzle-orm/node-postgres");
+    const { db, schema } = await import("@/db");
+    const { encrypt } = await import("@/lib/crypto");
+    const { officialPlanMetadata, officialPlanTokenAad, OFFICIAL_PLAN_REQUIRED_SCOPES, rewrapOfficialPlanSecrets } =
+      await import("@/lib/hermes-team/official-plan");
+    const id = `${ids.user}-official`;
+    const account = { id, userId: id, clientId: "fixture-client", hostId: "fixture-host", subject: id };
+    const expiresAt = new Date(Date.now() + 60_000);
+    vi.stubEnv("ENCRYPTION_KEYS", `previous:${randomBytes(32).toString("base64")}`);
+    vi.stubEnv("ENCRYPTION_PRIMARY_KID", "previous");
+    await db.transaction(async tx => {
+      await tx.insert(schema.users).values({ id, upn: id, name: "Fixture owner", authSource: "ldap" });
+      await tx.insert(schema.officialPlanConnections).values({ ...account, scopes: [...OFFICIAL_PLAN_REQUIRED_SCOPES],
+        tokenBundleEnc: encrypt("synthetic-bundle", officialPlanTokenAad(account)), expiresAt, catalog: ["fixture-model"],
+        catalogRevision: 1, catalogExpiresAt: expiresAt, verifiedAt: new Date() });
+      await tx.insert(schema.bots).values({ id, ownerId: id, name: "Fixture team" });
+      await tx.insert(schema.hermesTeamDefinitions).values({ botId: id, updatedBy: id, modelPolicy: { mode: "personal_required" } });
+      await tx.insert(schema.hermesTeamProfiles).values({ id, botId: id, userId: id, mode: "member", ownerKey: id, requestId: id });
+      await tx.insert(schema.conversations).values({ id, userId: id });
+      await tx.insert(schema.agentRuns).values({ id, botId: id, userId: id, conversationId: id, messageId: id });
+    });
+    onTestFinished(async () => {
+      await db.delete(schema.hermesTeamCandidateContexts).where(eq(schema.hermesTeamCandidateContexts.id, id));
+      await db.delete(schema.hermesTeamProfiles).where(eq(schema.hermesTeamProfiles.id, id));
+      await db.delete(schema.hermesTeamDefinitions).where(eq(schema.hermesTeamDefinitions.botId, id));
+      await db.delete(schema.users).where(eq(schema.users.id, id));
+    });
+    vi.stubEnv("ENCRYPTION_PRIMARY_KID", "k0");
+    const admission = new Client({ connectionString: process.env.DATABASE_URL });
+    await admission.connect();
+    let rotation: Promise<unknown> | undefined;
+    try {
+      await drizzle(admission, { schema }).transaction(async tx => {
+        const current = await officialPlanMetadata(id, "fixture-model", tx);
+        expect(current?.id).toBe(id);
+        rotation = Promise.allSettled([rewrapOfficialPlanSecrets()]);
+        // The worker must already hold its owner lock and be waiting for this
+        // transaction's connection lock before the insert checks its actor FK.
+        await vi.waitFor(async () => {
+          await tx.execute(sql`select pg_stat_clear_snapshot()`);
+          const waiting = await tx.execute(sql`select pid from pg_stat_activity where datname = current_database()
+            and pg_backend_pid() = any(pg_blocking_pids(pid)) and query like '%official_plan_connections%for update%'`);
+          expect(waiting.rowCount).toBe(1);
+        }, { timeout: 5000 });
+        await tx.execute(sql`insert into hermes_team_candidate_contexts
+          (id, run_id, bot_id, profile_id, actor_id, session_version, definition_version, mode, model_route,
+           personal_connection_id, personal_binding_hash, binding_hash, model_tokens, tool_token_hash, expires_at)
+          values (${id}, ${id}, ${id}, ${id}, ${id}, 0, 1, 'member', '{}', ${id}, ${current!.bindingHash},
+            repeat('a',64), '{}', repeat('b',64), ${expiresAt})`);
+      });
+      expect(await rotation).toMatchObject([{ status: "fulfilled", value: { deferred: { official_plan_connections: 1 } } }]);
+    } finally {
+      await admission.end();
+      await rotation;
+    }
+  }, 15000);
 });
