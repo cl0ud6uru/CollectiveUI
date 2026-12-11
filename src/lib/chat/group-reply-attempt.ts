@@ -1,6 +1,6 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { db, type DbOrTx, type Tx } from "@/db";
-import { conversations, messages } from "@/db/schema";
+import { conversations, groupBotWork, messages } from "@/db/schema";
 import { HttpError } from "@/lib/http-error";
 import { newId } from "@/lib/ids";
 import { runConfig } from "@/lib/runs/types";
@@ -23,6 +23,12 @@ export async function reclaimGroupReply(tx: Tx, conversationId: string, attempt:
   if (answer || conversation?.leaf !== attempt.promptId) throw new HttpError(409, "The group chat changed. Retry to load the saved conversation.");
   const prior = prompt.metadata?.groupReplyAttempt as GroupReplyAttempt | undefined;
   if (prior && prior.deadline > Date.now()) throw new HttpError(409, "The group reply is still in progress. Retry to check again.");
+  // A speaker may still be running on a host deployed before prompt ownership was recorded.
+  if (!prior) {
+    const [speaker] = await tx.select({ id: groupBotWork.id }).from(groupBotWork)
+      .where(and(eq(groupBotWork.conversationId, conversationId), gt(groupBotWork.expiresAt, sql`now()`))).limit(1);
+    if (speaker) throw new HttpError(409, "A group member is still working in this chat. Retry to check again.");
+  }
   await tx.update(messages).set({ metadata: { ...prompt.metadata, groupReplyAttempt: attempt } }).where(eq(messages.id, attempt.promptId));
 }
 

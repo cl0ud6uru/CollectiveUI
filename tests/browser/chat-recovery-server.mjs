@@ -62,7 +62,7 @@ const snapshot = () => ({ conversationId: 'synthetic-group', initialRows: rows, 
   run: active ? { id: 'fixture-run', status: 'running', segment: 0 } : null, resume: active });
 const admit = input => {
   if (input.message.role === 'assistant') rows = rows.map(r => r.id === input.message.id ? { ...r, message: input.message } : r);
-  else if (!rows.some(r => r.id === input.message.id)) rows.push(row(input.message, input.parentId));
+  else if (!input.recoverGroupReply || !rows.some(r => r.id === input.message.id)) rows.push(row(input.message, input.parentId));
   active = true;
 };
 const finish = () => {

@@ -13,10 +13,11 @@ import { newGroupReplyAttempt, reclaimGroupReply, releaseGroupReply } from "@/li
 
 beforeAll(async () => {
   await f.engine!.exec(`CREATE TABLE conversations (id text PRIMARY KEY, current_leaf_id text);
+    CREATE TABLE group_bot_work (id text PRIMARY KEY, conversation_id text, expires_at timestamptz);
     CREATE TABLE messages (id text PRIMARY KEY, conversation_id text, role text, parent_id text, metadata jsonb);`);
 }, 45_000);
 beforeEach(async () => {
-  await f.engine!.exec(`TRUNCATE conversations, messages;
+  await f.engine!.exec(`TRUNCATE conversations, messages, group_bot_work;
     INSERT INTO conversations VALUES ('chat','prompt');
     INSERT INTO messages VALUES ('prompt','chat','user',null,'{"replyTo":{"messageId":"source"}}');`);
 });
@@ -34,6 +35,14 @@ describe("group reply recovery", () => {
     expect(await releaseGroupReply(original)).toBe(false);
     expect(await releaseGroupReply(retry)).toBe(true);
     expect((await f.engine!.query("SELECT metadata FROM messages")).rows).toEqual([{ metadata: { replyTo: { messageId: "source" } } }]);
+  });
+
+  it("waits for a live speaker on an older host that has no whole-turn ownership marker", async () => {
+    await f.engine!.exec("INSERT INTO group_bot_work VALUES ('speaker', 'chat', now() + interval '30 seconds')");
+    const retry = newGroupReplyAttempt("prompt");
+    await expect(claim(retry)).rejects.toThrow("still working");
+    await f.engine!.exec("UPDATE group_bot_work SET expires_at = now() - interval '1 second'");
+    await expect(claim(retry)).resolves.toBeUndefined();
   });
 
   it("recovers an expired owner and prevents that owner from committing its answer later", async () => {
