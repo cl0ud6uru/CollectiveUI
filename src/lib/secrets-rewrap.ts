@@ -133,7 +133,7 @@ export async function rewrapAllSecrets(): Promise<number> {
   }
 
   // ChatGPT connections are rewrapped under their row lock (refresh tokens must never be written back stale).
-  changed += await rewrapChatGPTSecrets();
+  const chatgpt = await rewrapChatGPTSecrets();
   changed += await rewrapMemberMcpSecrets();
   for (const row of await db.select({ userId: chatgptDeviceLogins.userId, v: chatgptDeviceLogins.deviceAuthEnc }).from(chatgptDeviceLogins)) {
     const next = rewrap(row.v, `${AAD.chatgptDeviceAuth}|${row.userId}`);
@@ -164,10 +164,10 @@ export async function rewrapAllSecrets(): Promise<number> {
 
   const official = await rewrapOfficialPlanSecrets();
   const workflows = await rewrapWorkflowPayloads();
-  const remaining = Object.entries({ ...official.deferred, ...workflows.deferred }).filter(([, count]) => count > 0);
+  const remaining = Object.entries({ ...chatgpt.deferred, ...official.deferred, ...workflows.deferred }).filter(([, count]) => count > 0);
   if (remaining.length) {
     const counts = remaining.map(([table, count]) => `${table}: ${count}`).join(", ");
     throw new Error(`Key rotation is pending (${counts}). Finish or reconcile outstanding official account operations, or let pending sign-ins and native learning handoffs finish or expire. Rerun rotation with both keys before retiring the old key.`);
   }
-  return changed + official.changed + workflows.changed;
+  return changed + chatgpt.changed + official.changed + workflows.changed;
 }

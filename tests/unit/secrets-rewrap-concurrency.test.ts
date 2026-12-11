@@ -14,7 +14,7 @@ vi.mock("@/db", async () => {
 });
 vi.mock("@/lib/billing/secrets", () => ({ rewrapBillingSecrets: async () => 0 }));
 vi.mock("@/lib/remote-hermes/store", () => ({ rewrapRemoteHermesSecrets: async () => 0 }));
-vi.mock("@/lib/llm/chatgpt/store", () => ({ rewrapChatGPTSecrets: async () => 0 }));
+vi.mock("@/lib/llm/chatgpt/store", () => ({ rewrapChatGPTSecrets: async () => ({ changed: 0, deferred: {} }) }));
 vi.mock("@/lib/mcp/member-connections", () => ({ rewrapMemberMcpSecrets: async () => 0 }));
 
 import { db, schema } from "@/db";

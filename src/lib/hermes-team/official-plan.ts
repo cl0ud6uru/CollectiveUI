@@ -1,8 +1,8 @@
 import { createHash,randomUUID } from 'node:crypto';
-import { and,eq,inArray,ne,or,sql } from 'drizzle-orm';
+import { and,eq,gt,inArray,isNull,ne,or,sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db,type DbOrTx } from '@/db';
-import { officialPlanConnections,officialPlanAuthOperations,officialPlanAuthAttempts,officialPlanTransfers } from '@/db/schema';
+import { hermesTeamCandidateContexts,hermesTeamLearningHandoffs,officialPlanConnections,officialPlanAuthOperations,officialPlanAuthAttempts,officialPlanTransfers } from '@/db/schema';
 import { encrypt,decrypt,needsRewrap,rewrap } from '@/lib/crypto';
 import { loadPrincipal,type Principal } from '@/lib/auth/groups';
 import { HttpError } from '@/lib/authz';
@@ -20,7 +20,7 @@ const tokenSchema=z.object({version:z.literal(1),access:z.string().min(1).max(16
 const hash=(value:unknown)=>createHash('sha256').update(canonicalTeamToolInput(value)).digest('hex');
 export const officialPlanTokenAad=(row:Pick<OfficialPlanConnection,'id'|'userId'|'clientId'|'hostId'|'subject'> & {provenance?:OfficialPlanProvenance|null})=>`official_plan_connections.token_bundle_enc|${JSON.stringify([row.id,row.userId,row.clientId,row.hostId,row.subject])}${row.provenance?`|${hash(row.provenance)}`:''}`;
 
-/** Keep OAuth receipts bound to their original credential revision during worker key rotation. */
+/** Keep OAuth receipts and native work bound to their original credential revision during key rotation. */
 export async function rewrapOfficialPlanSecrets() {
   let changed = 0;
   let deferredConnections = 0;
@@ -29,8 +29,9 @@ export async function rewrapOfficialPlanSecrets() {
   for (const connection of connections) {
     if (!needsRewrap(connection.tokenBundleEnc)) continue;
     await db.transaction(async tx => {
-      // Official OAuth claims and protected imports take this same user lock before selecting the account.
-      await tx.execute(sql`select id from users where id = ${connection.userId} for update`);
+      // Serialize with OAuth and imports, while allowing a concurrent native admission holding
+      // the connection lock to finish inserting its foreign key to this user.
+      await tx.execute(sql`select id from users where id = ${connection.userId} for no key update`);
       const [row] = await tx.select().from(officialPlanConnections).where(eq(officialPlanConnections.id, connection.id)).for("update");
       if (!row || row.status === "revoked") return;
       const next = rewrap(row.tokenBundleEnc, officialPlanTokenAad(row));
@@ -45,7 +46,16 @@ export async function rewrapOfficialPlanSecrets() {
         eq(officialPlanTransfers.expectedConnectionId, row.id), eq(officialPlanTransfers.expectedRevision, row.revision),
         or(inArray(officialPlanTransfers.state, ["importing", "needs_attention"]),
           and(eq(officialPlanTransfers.state, "pending"), sql`${officialPlanTransfers.expiresAt} > now()`)))).limit(1);
-      if (operation || attempt || transfer) {
+      // Admitting a native grant takes a shared lock on this connection. A learning handoff
+      // can still need the original binding after its source grant has stopped.
+      const contexts = hermesTeamCandidateContexts, handoffs = hermesTeamLearningHandoffs;
+      const [nativeWork] = await tx.select({ id: contexts.id }).from(contexts)
+        .leftJoin(handoffs, eq(handoffs.sourceContextId, contexts.id))
+        .where(and(eq(contexts.personalConnectionId, row.id), or(
+          and(isNull(contexts.revokedAt), gt(contexts.expiresAt, sql`now()`)),
+          and(inArray(handoffs.state, ["pending", "queued", "running"]), gt(handoffs.expiresAt, sql`now()`))
+        ))).limit(1);
+      if (operation || attempt || transfer || nativeWork) {
         deferredConnections++;
         return;
       }
