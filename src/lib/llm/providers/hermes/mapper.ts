@@ -239,10 +239,14 @@ export class HermesMapper {
         const output = str(e.output);
         // Nothing streamed (e.g. the turn ran in a Hermes desktop's live Bot Chat): show the final answer.
         if (fromStatus && output) {
-          // The last delta can be just a prefix when event replay fails. An unrelated
-          // earlier interim message belongs in its own part before the recovered answer.
-          if (output.startsWith(this.streamedText)) this.text(parts, output.slice(this.streamedText.length));
-          else {
+          // Tool replies can start with blank lines that Hermes trims from status.output.
+          // Preserve the formatting already displayed and append only the missing suffix.
+          const exact = output.startsWith(this.streamedText);
+          const prefix = exact ? this.streamedText : this.streamedText.trimStart();
+          const final = exact ? output : output.trimStart();
+          if (final.startsWith(prefix)) this.text(parts, final.slice(prefix.length));
+          else if (prefix.trimEnd() !== final.trimEnd()) {
+            // An unrelated interim message stays in its own part.
             this.endText(parts);
             this.text(parts, output);
           }
