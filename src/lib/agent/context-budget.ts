@@ -15,6 +15,9 @@ export class ContextBudgetError extends Error {
   }
 }
 
+/** Only capacity failures can be reconsidered with fewer tool definitions. */
+export class ContextWindowExceeded extends ContextBudgetError {}
+
 const STATIC_PROMPT_TOO_LARGE = "This model's instructions and tools exceed its configured context budget. Remove some tools or ask an admin to increase the model context window.";
 
 export type ContextBudget = {
@@ -46,7 +49,15 @@ function estimateMessageTokens(message: ModelMessage, hermesAttachments = false)
 /** Keep the latest request and its protocol records. Only the prompt copy may contain result excerpts. */
 export async function compactModelContext(
   messages: ModelMessage[],
-  options: { inputBudgetTokens: number; instructions: Instructions | undefined; tools?: unknown; omittedTurnsBefore?: number; hermesAttachments?: boolean },
+  options: {
+    inputBudgetTokens: number;
+    instructions: Instructions | undefined;
+    tools?: unknown;
+    omittedTurnsBefore?: number;
+    hermesAttachments?: boolean;
+    /** In groups only real user requests begin new turns. Teammates can also have the model role "user". */
+    turnStarts?: ReadonlySet<number>;
+  },
 ): Promise<{ messages: ModelMessage[]; omittedTurns: number; notice?: string; instructions: Instructions | undefined; estimatedInputTokens: number }> {
   const projected = messages.slice();
   const originalCosts = messages.map(message => estimateMessageTokens(message, options.hermesAttachments));
@@ -58,7 +69,7 @@ export async function compactModelContext(
   const toolTokens = options.tools === undefined ? 0 : await estimateToolDefinitions(options.tools) + 512;
   const staticCost = () => toolTokens + estimateInstructions(instructionsWithContextNote(options.instructions, omissionNotice()));
   let staticTokens = staticCost();
-  if (staticTokens > options.inputBudgetTokens) throw new ContextBudgetError(STATIC_PROMPT_TOO_LARGE);
+  if (staticTokens > options.inputBudgetTokens) throw new ContextWindowExceeded(STATIC_PROMPT_TOO_LARGE);
   const excess = () => retainedTokens + staticTokens - options.inputBudgetTokens;
 
   // The newest tool batch may contain the only evidence for the next answer. Spend older results first.
@@ -82,7 +93,7 @@ export async function compactModelContext(
   const pendingBatch = messages.findLastIndex(message => message.role === "assistant" || message.role === "user") + 1;
   previewResults(0, pendingBatch);
   for (let next = 1; next < messages.length && excess() > 0; next++) {
-    if (messages[next].role !== "user") continue;
+    if (messages[next].role !== "user" || (options.turnStarts && !options.turnStarts.has(next))) continue;
     while (firstRetained < next) retainedTokens -= costs[firstRetained++];
     omittedTurns++;
     staticTokens = staticCost();
@@ -100,10 +111,10 @@ export async function compactModelContext(
 
   const estimatedInputTokens = retainedTokens + staticTokens;
   if (estimatedInputTokens > options.inputBudgetTokens) {
-    if (staticTokens > options.inputBudgetTokens) throw new ContextBudgetError(STATIC_PROMPT_TOO_LARGE);
+    if (staticTokens > options.inputBudgetTokens) throw new ContextWindowExceeded(STATIC_PROMPT_TOO_LARGE);
     if (messages.slice(firstRetained).some(message => message.role === "tool"))
-      throw new ContextBudgetError("The current tool exchange exceeds this model's context budget. Try a smaller tool result or a model with a larger context window.");
-    throw new ContextBudgetError("The latest turn is too large for this model's configured context budget. Shorten the request or increase the model context window.");
+      throw new ContextWindowExceeded("The current tool exchange exceeds this model's context budget. Try a smaller tool result or a model with a larger context window.");
+    throw new ContextWindowExceeded("The latest turn is too large for this model's configured context budget. Shorten the request or increase the model context window.");
   }
   const retained = projected.slice(firstRetained);
   const previewed = retained.some((message, i) => message !== messages[firstRetained + i]);

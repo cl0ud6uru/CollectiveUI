@@ -93,6 +93,38 @@ describe("durable native workspace approvals with embedded PostgreSQL and real e
     expect(await getRun(task.childRunId!)).toMatchObject({ status: "failed", error: expect.stringMatching(/exhausted/) });
     expect(fixture.exec).not.toHaveBeenCalled();
   });
+  it("persists and replays a truncated final answer after approval without repeating the command", async () => {
+    await db.update(schema.bots).set({ maxSteps: 2 }).where(eq(schema.bots.id, "bot"));
+    const { requests: [request] } = await paused();
+    await answerTaskApproval(owner, "origin", { runId: request.runId, approvalId: request.part.approval!.id, approved: true });
+    const model = scripted([
+      ...response().slice(0, -1),
+      { type: "finish", finishReason: { unified: "length", raw: "max_tokens" }, usage },
+    ]);
+    await executeRun(request.runId);
+    await executeRun(request.runId);
+    const run = (await getRun(request.runId))!;
+    expect(run).toMatchObject({ status: "failed", error: expect.stringMatching(/output limit/i) });
+    expect(fixture.exec).toHaveBeenCalledTimes(1);
+    expect(model.doStreamCalls).toHaveLength(1);
+    expect(model.doStreamCalls[0].tools ?? []).toEqual([]);
+    const [stored] = await db.select().from(schema.messages).where(eq(schema.messages.id, run.messageId));
+    expect(stored.parts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ toolCallId: "command", state: "output-available" }),
+      expect.objectContaining({ type: "text", text: "Fixture done" }),
+      { type: "data-run-error", data: { message: run.error } },
+    ]));
+    const filter = replayFilter(run.segment);
+    const chunks = [];
+    for (const event of await readEvents(run.id, 0, 1000)) {
+      const chunk = filter(event);
+      if (chunk === "end") break;
+      if (chunk) chunks.push(chunk);
+    }
+    expect(chunks.filter(chunk => chunk.type === "error")).toEqual([{ type: "error", errorText: run.error }]);
+    const replayed = await rebuildMessage(null, chunks, run.messageId);
+    expect(JSON.parse(JSON.stringify(replayed.parts))).toEqual(stored.parts);
+  });
   it.each(["deadline", "steps"] as const)("rejects exhausted delegated %s before committing even a partial approval",async kind=>{
     const {requests}=await paused([call("a"),call("b"),finish("tool-calls")]);const r=requests[0];
     const run=(await getRun(r.runId))!;const state=run.resumeState as import("@/lib/runs/types").ResumeState;

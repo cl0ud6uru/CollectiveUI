@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
-import { groupTranscript, initialQueue } from "@/lib/agent/group";
+import { groupContext, groupTranscript, initialQueue, mergeTurns } from "@/lib/agent/group";
+import { compactModelContext } from "@/lib/agent/context-budget";
 import { resolveMentions } from "@/lib/agent/mentions";
 import type { PortalUIMessage } from "@/lib/chat/store";
 
@@ -49,6 +50,48 @@ describe("group routing", () => {
       { role: "assistant", content: "Draft: Y" },
       { role: "user", content: "Shorter please" },
     ]);
+  });
+});
+
+describe("group context budgets", () => {
+  const handoff = "[Researcher]: Use the approved wording.\n\nIt's your turn, @Writer.";
+  const history: PortalUIMessage[] = [
+    { id: "1", role: "user", parts: [{ type: "text", text: "Archived draft. ".repeat(1500) }] },
+    { id: "2", role: "assistant", parts: [
+      { type: "data-speaker", data: { botId: "r", name: "Researcher", avatar: null } },
+      { type: "text", text: "Archived findings." },
+      { type: "data-speaker", data: { botId: "d", name: "Directory Bot", avatar: null } },
+      { type: "text", text: "Archived contact." },
+    ] },
+    { id: "3", role: "user", parts: [{ type: "text", text: "Draft a new announcement." }] },
+  ];
+
+  it("lets a new speaker omit a large exchange without losing the request or its handoff", async () => {
+    const { messages, turnStarts } = groupContext(history, "w", "openai", handoff);
+    const bounded = await compactModelContext(messages, { instructions: "Policy", inputBudgetTokens: 2_000, turnStarts });
+    expect(bounded.omittedTurns).toBe(1);
+    expect(bounded.messages).toEqual([{ role: "user", content: `Draft a new announcement.\n\n${handoff}` }]);
+    expect(mergeTurns(messages)).toEqual(mergeTurns([...groupTranscript(history, "w"), { role: "user", content: handoff }]));
+  });
+
+  it("never keeps a teammate's reply after evicting the request it answered", async () => {
+    // Researcher's own reply is an assistant message. Directory Bot then starts a model user message.
+    const { messages, turnStarts } = groupContext(history, "r", "openai");
+    const bounded = await compactModelContext(messages, { instructions: "Policy", inputBudgetTokens: 2_000, turnStarts });
+    expect(bounded.omittedTurns).toBe(1);
+    expect(bounded.messages).toEqual([{ role: "user", content: "Draft a new announcement." }]);
+  });
+
+  it("rejects a current request that cannot fit instead of sending a handoff alone", async () => {
+    const { messages, turnStarts } = groupContext(history.slice(0, 1), "w", "openai", handoff);
+    await expect(compactModelContext(messages, { instructions: "Policy", inputBudgetTokens: 2_000, turnStarts }))
+      .rejects.toThrow(/latest turn/i);
+  });
+
+  it("keeps the merged transcript for a session-backed Hermes speaker", () => {
+    const { messages, turnStarts } = groupContext(history, "w", "hermes", handoff);
+    expect(messages).toEqual(mergeTurns([...groupTranscript(history, "w", "hermes"), { role: "user", content: handoff }]));
+    expect(turnStarts).toBeUndefined();
   });
 });
 

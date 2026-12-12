@@ -7,9 +7,7 @@ import { jsonbSafe } from "@/lib/jsonb";
 import {
   createUIMessageStream,
   getToolOrDynamicToolName,
-  isStepCount,
   isToolUIPart,
-  streamText,
   toUIMessageStream,
   type ModelMessage,
   type UserModelMessage,
@@ -30,7 +28,7 @@ import { buildInstructionSections, toModelInstructions } from "./instructions";
 import { memoryEnabled, selectMemories } from "./memory";
 import { resolveMentions } from "./mentions";
 import { resolveAttachmentsForModel } from "./prepare";
-import { compactModelContext, resolveContextBudget } from "./context-budget";
+import { streamAgentReply } from "./model-loop";
 import { toolStatus } from "./persist";
 import { buildToolset } from "./toolset";
 import { releaseGroupReply, type GroupReplyAttempt } from "@/lib/chat/group-reply-attempt";
@@ -106,6 +104,27 @@ export function groupTranscript(history: PortalUIMessage[], selfId: string, prov
     }
   }
   return mergeTurns(out);
+}
+
+/**
+ * Teammate replies have the model role "user" too. Keep each actual request and all its replies
+ * together until compaction, even for a speaker who sat out the previous turns. Hermes owns its
+ * session history and reads the last merged user message, so keep its existing transcript intact.
+ */
+export function groupContext(history: PortalUIMessage[], selfId: string, provider: AiApp["provider"], handoff?: string) {
+  const messages: ModelMessage[] = [];
+  const turnStarts = provider === "hermes" ? undefined : new Set<number>();
+  let start = 0;
+  for (let end = 1; end <= history.length; end++) {
+    const last = end === history.length;
+    if (!last && (!turnStarts || history[end].role !== "user")) continue;
+    const turn = groupTranscript(history.slice(start, end), selfId, provider);
+    turnStarts?.add(messages.length);
+    if (last && handoff) messages.push(...mergeTurns([...turn, { role: "user", content: handoff }]));
+    else messages.push(...turn);
+    start = end;
+  }
+  return { messages, turnStarts };
 }
 
 /** Providers expect alternating turns: merge consecutive same-role text messages. */
@@ -205,14 +224,10 @@ export async function runGroupTurn(opts: {
           });
 
           const visible = await resolveAttachmentsForModel(history, app, conversation.userId);
-          const messages = groupTranscript(visible, bot.id, app.provider);
           const handoff = spoken.filter((s) => s.id !== bot.id);
-          if (handoff.length) {
-            messages.push({
-              role: "user",
-              content: handoff.map((s) => `[${s.name}]: ${s.text}`).join("\n\n") + `\n\nIt's your turn, @${bot.name}.`,
-            });
-          }
+          const { messages, turnStarts } = groupContext(visible, bot.id, app.provider, handoff.length
+            ? handoff.map((s) => `[${s.name}]: ${s.text}`).join("\n\n") + `\n\nIt's your turn, @${bot.name}.`
+            : undefined);
 
           const { model, capabilities } = await resolveModel(app, {
             purpose: "group",
@@ -223,47 +238,35 @@ export async function runGroupTurn(opts: {
             nativeSearch: toolset.nativeSearch,
           });
           const instructions = toModelInstructions(sections, capabilities.instructionStyle);
-          const contextBudget = resolveContextBudget(app.contextWindowTokens, app.maxTokens);
           let lastContextNotice: string | undefined;
-          let omittedContextTurns = 0;
-          const result = streamText({
-            model,
-            // The UI boundary below emits a safe diagnostic instead of the SDK raw-error logger.
-            onError: () => {},
-            instructions,
-            messages: endWithUser(mergeTurns(messages)),
-            tools: toolset.tools,
-            toolApproval: toolset.approval,
-            experimental_toolApprovalSecret: toolApprovalSecret(),
-            stopWhen: isStepCount(Math.min(bot.maxSteps, toolSettings.maxStepsCap)),
-            temperature: app.temperature ?? undefined,
-            maxOutputTokens: contextBudget.outputReserveTokens,
-            timeout: toolset.timeout,
+          const { result, stream } = streamAgentReply({
+            app, model, instructions, toolset,
+            messages: endWithUser(messages),
+            maxSteps: Math.min(bot.maxSteps, toolSettings.maxStepsCap),
+            approvalSecret: toolApprovalSecret(),
             abortSignal: opts.abortSignal,
-            ...(toolset.nativeSearch ? { maxRetries: 0 } : {}),
-            prepareStep: async ({ messages: stepMessages }) => {
-              const bounded = await compactModelContext(stepMessages, {
-                inputBudgetTokens: contextBudget.inputBudgetTokens,
-                instructions,
-                tools: toolset!.tools,
-                omittedTurnsBefore: omittedContextTurns,
-                hermesAttachments: app.provider === "hermes",
-              });
-              omittedContextTurns = bounded.omittedTurns;
-              if (bounded.notice && bounded.notice !== lastContextNotice) {
-                lastContextNotice = bounded.notice;
-                writer.write({ type: "data-notice", data: { message: bounded.notice }, transient: true });
-              }
-              return { messages: bounded.messages, instructions: bounded.instructions };
+            group: { turnStarts, mergeTurns },
+            onNotice: message => {
+              if (message === lastContextNotice) return;
+              lastContextNotice = message;
+              writer.write({ type: "data-notice", data: { message }, transient: true });
             },
           });
           // Pipe chunks in order so each bot's reply stays grouped under its speaker marker.
           const reader = toUIMessageStream({
-            stream: result.stream,
+            stream,
             tools: toolset.tools,
             sendSources: true,
             sendStart: false,
             sendFinish: false,
+            messageMetadata: ({ part }) => {
+              // Count partial replies too, even when this speaker cannot hand off.
+              if (part.type === "finish") {
+                inputTokens += part.totalUsage.inputTokens ?? 0;
+                outputTokens += part.totalUsage.outputTokens ?? 0;
+              }
+              return undefined;
+            },
             onError: (err) => nativeErrorText(err),
           }).getReader();
           let failed: string | undefined;
@@ -281,9 +284,6 @@ export async function runGroupTurn(opts: {
           if (failed) throw new BotReplyError(failed);
           const finalStep = await result.finalStep;
           const text = finalStep.text ?? "";
-          const usage = await result.usage;
-          inputTokens += usage.inputTokens ?? 0;
-          outputTokens += usage.outputTokens ?? 0;
           spoken.push({ id: bot.id, name: bot.name, text });
 
           // Visible handoffs: @mentions of other members queue them next.
