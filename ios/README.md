@@ -78,8 +78,8 @@ server's message primary key prevents this retry from admitting a second turn.
 Group conversations require status confirmation instead of offering that retry.
 
 Automatic stream reconnection is bounded. If the server is still working after
-that budget, the header says **Reply still running** and **Reconnect to reply**
-reattaches explicitly. A confirmed Stop retains the stopped turn across navigation.
+that budget, the bot status reads **Reply still running**. Tap **Reconnect to reply**
+to reattach. A confirmed Stop retains the stopped turn across navigation.
 If Stop finds no run, returns an invalid outcome, or precedes the first server reply
 identity, the app retains the original submission and checks its status before
 another send. Conversation-level cancellation counts alone cannot prove that a
@@ -179,7 +179,7 @@ Offline demo website previews do not open a browser or make network requests.
 Use `--demo-role member` for non-admin fixtures, `--demo-settings-section admin`
 with `--demo-screen settings` for the administrator directory, and `--demo-screen
 welcome` for the welcome screen. Regression tests capture personal/admin route
-previews, role visibility, welcome navigation and header/transcript separation.
+previews, role visibility, welcome navigation and first-message clearance under the floating header.
 The screenshot script explicitly sets `--demo-appearance` per scenario, requires
 both iPhone/iPad and fails on any required screenshot failure or empty file.
 Build its Debug app with `QA_APP_BUNDLE_IDENTIFIER=io.collectiveui.qa`; screenshots
@@ -206,7 +206,21 @@ SwiftUI, with a native `UITextView` for the composer. Return (including a hardwa
 inserts a newline. Only the Send button submits a message.
 
 Settings → Appearance saves System, Light or Dark independently of the phone's setting.
-The chat header sits outside the scrolling viewport at every text size and orientation, so identity controls never obscure messages.
+On iPhone and iPad, the bot avatar floats above a centered name capsule. The first message starts
+below the header, and messages scroll behind a soft blur. Reduce Transparency makes the backdrop
+opaque. In compact height or at accessibility text sizes, the avatar sits beside the name and status.
+The waveform starts voice and the ellipsis opens chat history and bot details.
+
+A dot beside the name indicates a reply in progress. A raised hand signals an approval request
+and an exclamation mark signals an error or unavailable bot. Tap the avatar or name for the full
+status in bot details. VoiceOver reads it directly on the button. Web also centers the bot above
+the conversation, with separate workspace, sharing and administration controls. macOS keeps its
+inline title and inspector. All three clients show bot activity in the sidebar.
+
+When the iPhone drawer or iPad sidebar is closed, a purple dot on **Open sidebar** signals background work.
+An amber exclamation mark takes priority when another approval is pending. VoiceOver reads the bot names and
+statuses on that button. Activity changes leave the header and transcript in place.
+
 The unified composer has its plus menu inside the capsule and the microphone on the right. Its placeholder is
 `Ask anything` for models or `Message <bot>` for bots. Typing `/` or choosing Commands in the plus menu opens the command picker without submitting; bot skills come from the conversation snapshot,
 and Hermes controls use `/api/chat/commands` (including its revision and retry identifiers).
