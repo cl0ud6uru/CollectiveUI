@@ -13,6 +13,11 @@ struct DesktopCommands: Commands {
                 .disabled(workspace == nil)
         }
         SidebarCommands()
+        CommandGroup(after: .textEditing) {
+            Button("Search Chats and Bots…", systemImage: "magnifyingglass") { workspace?.showSearch = true }
+                .keyboardShortcut("k")
+                .disabled(workspace == nil)
+        }
         CommandGroup(after: .windowList) {
             Button("Show Main Window") { openWindow(id: "main") }
                 .keyboardShortcut("0")

@@ -442,7 +442,8 @@ public struct SearchResponse: Decodable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        results = c.lenient([SearchResult].self, .results) ?? []
+        // Surface missing or malformed results as a retryable search failure.
+        results = try c.decode([SearchResult].self, forKey: .results)
     }
 }
 

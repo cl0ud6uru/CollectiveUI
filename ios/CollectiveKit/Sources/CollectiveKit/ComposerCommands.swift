@@ -63,7 +63,7 @@ public enum ComposerCommands {
             ]
         }
         guard target.kind == "bot" else { return [] }
-        return [ComposerCommand("/new", "Start a fresh chat; keep this one in history"), ComposerCommand("/reset", "Same as /new")]
+        return [ComposerCommand("/new", "Start a new chat and keep this one in your history"), ComposerCommand("/reset", "Same as /new")]
             + skills.map { ComposerCommand("/" + $0.slug, $0.description.isEmpty ? $0.name : $0.description, isSkill: true) }
     }
 

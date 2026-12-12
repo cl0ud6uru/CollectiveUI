@@ -8,8 +8,9 @@ The bot features below describe ordinary **native caller bots** unless stated ot
 
 **Everyday chat**
 
-- Collapsible sidebar. On narrow screens, the navigation drawer keeps keyboard focus inside while open; Search, New group and sidebar menus take keyboard focus until dismissed. Escape and **Close sidebar** dismiss the drawer and return focus to its opener. Resizing to desktop closes the drawer. History is grouped as Today, Yesterday, Previous 7/30 days and by month. Chats can be pinned, renamed, archived or deleted.
-- Projects (folders) and full-text chat search (⌘/Ctrl-K).
+- On the web, collapse **Bots**, **Groups**, **Projects** or **Recent chats** to make room in the sidebar. Use the menu next to a chat to pin, rename, move, archive or delete it. On narrow screens, Escape closes the active menu or search first. Press it again to close the drawer and return to the conversation.
+- Choose **Search chats** or press **⌘K** or **Ctrl+K** on the web. Search by bot name, label or words in a conversation. Use the arrow keys to move between results and Enter to open one. On macOS, **⌘K** focuses the sidebar search field and Return opens the first match. On iPhone and iPad, tap **Search chats**, then tap a result. If chat history fails to load, you can still open matching bots or choose **Try again** to keep the query.
+- To add a command to a draft, open **Commands** in the web or Mac composer, or choose **Commands** from the **+** menu on iPhone or iPad. Press **⌘/** on Mac or **Ctrl+/** on Windows or Linux while you type. On macOS you can also filter the list and press Return to insert the first match. Review the draft and send it when ready. The available commands and skills depend on the selected chat.
 - Model picker, a centered composer on the first screen, and streaming answers.
 - Markdown with tables, highlighted code (with copy buttons) and KaTeX math.
 - Edit a question or regenerate an answer; both create branches you can flip between (`‹ 2/3 ›`).

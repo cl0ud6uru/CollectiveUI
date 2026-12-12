@@ -175,7 +175,8 @@ export function Chat({
   const [commandOutput, setCommandOutput] = useState<{ scope: string; result: CommandResult } | null>(null);
   const [catalogState, setCatalogState] = useState<{ scope: string; version: number; value: HermesCommandCatalog | null; error?: boolean } | null>(null);
   const [catalogVersion, setCatalogVersion] = useState(0);
-  const catalog = catalogState?.scope === commandScope && catalogState.version === catalogVersion ? catalogState.value : null;
+  const scopedCatalog = catalogState?.scope === commandScope ? catalogState : null;
+  const catalog = scopedCatalog?.version === catalogVersion && !scopedCatalog.error ? scopedCatalog.value : null;
   const commandAttempt = useRef<{ scope: string; text: string; nextId: string } | null>(null);
   const commandRevisions = useRef(new Map<string, number>());
   const hermes = target?.hermes === true && target.kind !== "group";
@@ -202,19 +203,28 @@ export function Chat({
           if (value.backend === "hermes") commandRevisions.current.set(commandScope, Math.max(commandRevisions.current.get(commandScope) ?? 0, value.revision));
           setCatalogState({ scope: commandScope, version: catalogVersion, value: value.backend === "hermes" ? value : null });
         }
-      }).catch(() => { if (!ac.signal.aborted) setCatalogState({ scope: commandScope, version: catalogVersion, value: null, error: true }); });
+      }).catch(() => {
+        // Keep the last known command list for this chat without reusing stale model or approval state.
+        if (!ac.signal.aborted) setCatalogState(previous => ({
+          scope: commandScope, version: catalogVersion, error: true,
+          value: previous?.scope === commandScope ? previous.value : null,
+        }));
+      });
     return () => ac.abort();
   }, [hermes, conversationId, target?.kind, target?.id, commandScope, catalogVersion]);
 
+  const composerCommandList = target ? composerCommands({
+    kind: target.kind, hermes, embedded, skills, catalogCommands: scopedCatalog?.value?.commands,
+  }) : undefined;
   const hermesCommands = hermes ? {
     models: catalog?.models.available ? catalog.models.items : [],
     routes: catalog?.modelRoutes ?? [],
     requested: catalog?.requestedModel ?? null,
-    discoveryNote: !catalog ? (catalogState?.scope === commandScope && catalogState.error ? "Discovery unavailable; local controls still work." : "Checking Hermes capabilities… Local controls are ready.")
-      : catalog.capabilityWarning ?? (!catalog.skills.available ? "Skills discovery unavailable. /skills explains; chat still works." : "Skills are discoverable with /skills; native invocation is not available yet."),
+    discoveryNote: !catalog ? (scopedCatalog?.error ? "Discovery unavailable. Local controls still work." : "Checking Hermes capabilities… Local controls are ready.")
+      : catalog.capabilityWarning ?? (!composerCommandList?.some(c => c.value === "/skills") ? ""
+        : !catalog.skills.available ? "Skills discovery unavailable. Use /skills for details." : "Use /skills to browse skills. Native invocation is unavailable."),
   } : undefined;
   const commandResult = commandOutput?.scope === commandScope ? commandOutput.result : null;
-  const composerCommandList = target ? composerCommands({ kind: target.kind, hermes, embedded, skills }) : undefined;
   const voiceTarget = target?.kind === "app" ? { appId: target.id, ...(started ? { conversationId } : {}) }
     : target?.kind === "bot" ? { botId: target.id, ...(started ? { conversationId } : {}) } : undefined;
 
@@ -780,8 +790,18 @@ export function Chat({
     <div className="flex h-full">
       <div ref={paneRef} className="@container/chat-pane flex h-full min-w-0 flex-1 flex-col">
         {/* Header */}
-        <header ref={headerRef} className={cn("shrink-0 gap-2 px-2 md:px-3", centeredBotHeader ? "grid grid-cols-[minmax(0,1fr)_auto] items-start pt-2 pb-3" : target?.kind === "group" ? "flex min-h-14 flex-wrap items-center justify-between py-1" : "flex h-14 items-center justify-between", overlayHeader && styles.overlay)}>
-          <div className={cn("flex min-w-0 max-w-full items-center gap-1", centeredBotHeader && "z-10 col-start-1 row-start-1 justify-self-start", styles.controls)}>
+        <header ref={headerRef} className={cn(
+          "shrink-0 gap-x-2 px-2 md:px-3",
+          centeredBotHeader
+            ? "grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-1 gap-y-1 pt-2 pb-3"
+            : "flex min-h-14 flex-wrap items-center justify-between py-1",
+          overlayHeader && styles.overlay,
+        )}>
+          <div className={cn(
+            "flex min-w-0 max-w-full items-center gap-1",
+            centeredBotHeader ? "z-10 col-start-1 row-start-1 justify-self-start" : target?.kind === "bot" ? "flex-[1_1_13rem]" : "flex-[1_1_8rem]",
+            styles.controls,
+          )}>
             <button onClick={() => setMobileOpen(true)} className="rounded-lg p-2 text-muted hover:bg-hover md:hidden" aria-label="Open sidebar">
               <MenuIcon className="h-5 w-5" />
             </button>
@@ -800,7 +820,11 @@ export function Chat({
               />
             )}
           </div>
-          <div className={cn("flex shrink-0 items-center gap-1", target?.kind === "group" && "ml-auto", centeredBotHeader && "z-10 col-start-2 row-start-1 justify-self-end", styles.controls)}>
+          <div className={cn(
+            "ml-auto flex max-w-full flex-wrap items-center justify-end gap-0.5 @min-[24rem]/chat-pane:gap-1",
+            centeredBotHeader && "z-10 col-start-2 row-start-1 justify-self-end @min-[50rem]/chat-pane:max-w-[calc(50%-3rem)]",
+            styles.controls,
+          )}>
             {voiceTarget && <VoiceControl key={`${target?.kind}:${target?.id}`} target={voiceTarget} conversationId={conversationId} name={target?.name ?? "Assistant"} icon={target?.icon}
               disabled={unavailable || searchPending || !!retryAdmission || (!voiceActive && busy)} onActiveChange={setVoiceActive}
               onConversationChange={() => { void syncVoiceConversation().catch(() => {}); }}
@@ -912,7 +936,7 @@ export function Chat({
                   {target.description && <p className="mt-2 max-w-lg text-sm text-muted wrap-anywhere">{target.description}</p>}
                 </div>
               ) : (
-                <h1 className="mb-8 text-center text-[28px] font-normal">{branding.welcomeText}</h1>
+                <h1 className="mb-7 text-center text-[26px] font-medium tracking-tight text-balance wrap-anywhere sm:text-3xl">{branding.welcomeText}</h1>
               )}
             </> : (
               <div className={cn("mx-auto w-full max-w-3xl px-4 pb-8 pt-4 md:px-6", bubbles ? "space-y-3" : "space-y-6", overlayHeader && styles.messages)}>
@@ -986,7 +1010,7 @@ export function Chat({
           </div>
           <div className={empty ? "mb-auto w-full max-w-3xl shrink-0" : "relative mx-auto w-full max-w-3xl px-4 pb-3 md:px-6"}>
               {/* Replies fade out under the composer instead of colliding with it. */}
-              {!empty && <div aria-hidden className="pointer-events-none absolute inset-x-0 -top-8 h-8 bg-gradient-to-t from-bg to-transparent" />}
+              {!empty && !atBottom && <div aria-hidden className="pointer-events-none absolute inset-x-0 -top-8 h-8 bg-gradient-to-t from-bg to-transparent" />}
               {!empty && !atBottom && (
                 <button
                   onClick={() => {
@@ -1000,7 +1024,7 @@ export function Chat({
                 </button>
               )}
               {commandResult && <CommandResultCard result={commandResult} onClose={() => setCommandOutput(null)} />}
-              {hermes && (!catalog || catalog.commands.some(c => c.name === "yolo")) && <SessionYoloStatus state={catalog?.yolo} />}
+              {hermes && composerCommandList?.some(c => c.value === "/yolo") && <SessionYoloStatus state={catalog?.yolo} />}
               <Composer
                 tools={target && <NativeSearchControl key={`${target.kind}:${target.id}`} target={target} conversationId={conversationId} started={persisted} busy={busy || !!retryAdmission} onChange={searchChanged} />}
                 ref={composerRef}
@@ -1025,13 +1049,13 @@ export function Chat({
               {empty && target?.kind === "bot" && !!target.starters?.length && (
                 <div className="mt-4 flex flex-wrap justify-center gap-2">
                   {target.starters.map((s) => (
-                    <button key={s} onClick={() => void composerRef.current?.submit(s)} disabled={unavailable || searchPending} className="rounded-full border border-border px-4 py-2 text-sm text-muted hover:bg-hover hover:text-fg">
+                    <button key={s} onClick={() => void composerRef.current?.submit(s)} disabled={unavailable || searchPending} className="min-h-11 max-w-full rounded-full border border-border px-4 py-2 text-sm wrap-anywhere text-muted hover:bg-hover hover:text-fg focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50">
                       {s}
                     </button>
                   ))}
                 </div>
               )}
-              {!empty && <p className="mt-2 text-center text-xs text-subtle">AI can make mistakes. Check important info.</p>}
+              {!empty && <p className="mt-2 text-center text-xs text-muted">AI can make mistakes. Check important info.</p>}
           </div>
         </div>
       </div>
@@ -1056,14 +1080,14 @@ export function Chat({
 /** Center on the conversation pane; narrow panes give the controls their own row. */
 function BotHeader({ bot, state, status }: { bot: TargetOption; state: BlobState; status: string | null }) {
   return (
-    <div className="col-span-2 col-start-1 row-start-2 flex min-w-0 flex-col items-center gap-1 px-2 text-center @min-[50rem]/chat-pane:row-start-1">
+    <div className="col-span-2 col-start-1 row-start-2 flex min-w-0 items-center justify-center gap-2 px-2 @min-[36rem]/chat-pane:flex-col @min-[36rem]/chat-pane:gap-1 @min-[36rem]/chat-pane:text-center @min-[50rem]/chat-pane:row-start-1">
       {/* Scale the whole avatar so sprite cells and emoji fallbacks keep their proportions. */}
-      <div className={cn("h-16 w-16 @min-[36rem]/chat-pane:h-[84px] @min-[36rem]/chat-pane:w-[84px]", styles.avatar)}>
-        <BotAvatar botId={bot.id} value={bot.icon} size={84} state={state} className="origin-top-left scale-[0.761905] @min-[36rem]/chat-pane:scale-100" />
+      <div className={cn("size-[36px] shrink-0 @min-[36rem]/chat-pane:size-[84px]", styles.avatar)}>
+        <BotAvatar botId={bot.id} value={bot.icon} size={84} state={state} className="origin-top-left scale-[0.428571] @min-[36rem]/chat-pane:scale-100" />
       </div>
-      <div className={cn("w-full min-w-0 max-w-lg leading-tight", styles.identity)}>
+      <div className={cn("min-w-0 max-w-lg leading-tight", styles.identity)}>
         <h1 title={bot.name} className="truncate text-[15px] font-medium">{bot.name}</h1>
-        <div title={status ?? bot.label ?? undefined} aria-live="polite" className={cn("truncate text-xs", state === "waiting" ? "text-warn" : state === "idle" ? "text-subtle" : "text-working")}>
+        <div title={status ?? bot.label ?? undefined} aria-live="polite" className={cn("truncate text-xs", state === "waiting" ? "text-warn" : state === "idle" ? "text-muted" : "text-working")}>
           {status ?? bot.label ?? "Ready"}
         </div>
       </div>

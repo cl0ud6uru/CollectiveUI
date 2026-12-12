@@ -50,7 +50,7 @@ export function CopyButton({ text, label = "Copy", className = "" }: { text: str
         setTimeout(() => setCopied(false), 1500);
       }}
       className={`flex items-center gap-1 ${className}`}
-      aria-label={label}
+      aria-label={copied ? "Copied" : label || "Copy message"}
     >
       {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
       <span>{copied ? "Copied" : label}</span>

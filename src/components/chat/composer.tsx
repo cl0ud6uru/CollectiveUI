@@ -7,8 +7,8 @@ import { BotAvatar } from "@/components/bots/bot-avatar";
 import { Tip } from "@/components/ui/tooltip";
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuTrigger } from "@/components/ui/menu";
 import { cn } from "@/lib/utils";
-import { HERMES_COMMANDS, routeProvider, type HermesModelRoute } from "@/lib/chat/hermes-commands";
-import { insertCommandIntoDraft, type ComposerCommand } from "@/lib/chat/composer-commands";
+import type { HermesModelRoute } from "@/lib/chat/hermes-commands";
+import { hermesCommandMatches, insertCommandIntoDraft, type ComposerCommand } from "@/lib/chat/composer-commands";
 import type { ReplyContext } from "@/lib/chat/reply";
 
 export type UploadedFile = { id: string; url: string; filename: string; mediaType: string };
@@ -79,6 +79,7 @@ export const Composer = forwardRef<
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const mentionMenuId = useId();
   const commandButtonRef = useRef<HTMLButtonElement>(null);
+  const [commandMenuOpen, setCommandMenuOpen] = useState(false);
   const commandChosen = useRef(false);
   const replyMention = useRef<string | null>(null);
 
@@ -273,27 +274,8 @@ export const Composer = forwardRef<
   }
 
   const slashQuery = /^\/([\w-]*)$/.exec(text)?.[1];
-  const skillMatches = !hermesCommands && slashQuery !== undefined ? skills.filter((s) => s.slug.startsWith(slashQuery.toLowerCase())).slice(0, 6) : [];
-  const commandQuery = /^\/(?:hermes\s+)?([\w-]*)$/i.exec(text)?.[1]?.toLowerCase();
-  const modelQuery = /^\/(?:hermes\s+)?model\s+(\S*)$/i.exec(text)?.[1];
-  const prefix = /^\/hermes\s/i.test(text) ? "/hermes " : "/";
-  type Match = { value: string; description: string; group?: string; disabled?: boolean; current?: boolean };
-  /** Model picker: "default", then every route Hermes advertises grouped by provider; routes an admin hasn't enabled stay visible but can't be chosen. */
-  const modelMatches = (): Match[] => {
-    if (!hermesCommands || modelQuery === undefined) return [];
-    const routes: HermesModelRoute[] = hermesCommands.routes.length ? hermesCommands.routes : hermesCommands.models.map((id) => ({ id, allowed: true }));
-    const q = modelQuery.toLowerCase();
-    const current = hermesCommands.requested;
-    return [
-      ...("default".startsWith(q) ? [{ value: `${prefix}model default`, group: "Hermes default", description: "Clear this chat's model request", current: current === null }] : []),
-      ...routes.filter((r) => r.id.toLowerCase().includes(q)).sort((a, b) => routeProvider(a.id).localeCompare(routeProvider(b.id)) || a.id.localeCompare(b.id))
-        .map((r) => ({ value: `${prefix}model ${r.id}`, group: routeProvider(r.id), disabled: !r.allowed, current: current === r.id,
-          description: r.allowed ? "Request this route for future turns" : "Not enabled by an admin for this app" })),
-    ];
-  };
-  const commandMatches: Match[] = !hermesCommands || menuDismissed ? [] : modelQuery !== undefined
-    ? modelMatches()
-    : commandQuery !== undefined ? HERMES_COMMANDS.filter((c) => c.name.startsWith(commandQuery)).map((c) => ({ value: `${prefix}${c.name}`, description: c.description })) : [];
+  const skillMatches = !hermesCommands && !menuDismissed && slashQuery !== undefined ? skills.filter((s) => s.slug.startsWith(slashQuery.toLowerCase())).slice(0, 6) : [];
+  const commandMatches = hermesCommands && !menuDismissed ? hermesCommandMatches(text, commands ?? [], hermesCommands) : [];
   const selectedIndex = Math.min(menuIndex, Math.max(0, commandMatches.length - 1));
   useEffect(() => {
     if (commandMatches.length) document.getElementById(`hermes-command-${selectedIndex}`)?.scrollIntoView({ block: "nearest" });
@@ -346,14 +328,14 @@ export const Composer = forwardRef<
       {commandMatches.length > 0 && (
         <div className="absolute bottom-full left-0 right-0 z-20 mb-2 rounded-2xl border border-border bg-surface p-1.5 shadow-lg" data-testid="hermes-command-menu">
           <p className="px-2.5 py-1 text-xs text-subtle">Hermes controls · ↑↓ choose · Tab / Enter complete · Esc close</p>
-          <div id="hermes-command-options" role="listbox" aria-label="Hermes commands" className="max-h-64 overflow-y-auto">
+          <div id="hermes-command-options" role="listbox" aria-label="Hermes commands" className="max-h-[min(16rem,35dvh)] overflow-y-auto">
             {commandMatches.map((c, i) => (
               <div key={c.value}>
                 {c.group && c.group !== commandMatches[i - 1]?.group && <p className="px-2.5 pb-0.5 pt-1.5 text-xs font-medium uppercase tracking-wide text-subtle">{c.group}</p>}
                 <button id={`hermes-command-${i}`} role="option" aria-selected={i === selectedIndex} aria-disabled={c.disabled || undefined}
                   onMouseDown={(e) => e.preventDefault()} onClick={() => insertCommand(c.value)}
                   className={cn("flex w-full gap-2 rounded-lg px-2.5 py-2 text-left text-sm", i === selectedIndex ? "bg-hover" : "hover:bg-hover", c.disabled && "opacity-50")}>
-                  <span className="shrink-0 font-mono">{c.value}</span><span className="text-muted">{c.description}</span>
+                  <span className="max-w-[55%] shrink-0 font-mono wrap-anywhere">{c.value}</span><span className="text-muted">{c.description}</span>
                   {c.current && <span className="ml-auto shrink-0 text-xs text-subtle">current</span>}
                 </button>
               </div>
@@ -383,8 +365,8 @@ export const Composer = forwardRef<
         </div>
       )}
       {skillMatches.length > 0 && (
-        <div className="absolute bottom-full left-0 right-0 mb-2 rounded-2xl border border-border bg-popover p-1.5 shadow-lg">
-          <div className="px-2.5 py-1 text-xs text-subtle">Skills</div>
+        <div className="absolute bottom-full left-0 right-0 mb-2 max-h-[min(16rem,40dvh)] overflow-y-auto rounded-2xl border border-border bg-popover p-1.5 shadow-lg">
+          <div className="px-2.5 py-1 text-xs text-muted">Skills</div>
           {skillMatches.map((s) => (
             <button
               key={s.slug}
@@ -404,8 +386,8 @@ export const Composer = forwardRef<
       )}
       <div
         className={cn(
-          "rounded-[28px] bg-surface p-2.5 shadow-composer transition-colors",
-          dragging && "ring-2 ring-accent",
+          "rounded-[26px] bg-surface p-2.5 shadow-composer ring-1 motion-safe:transition-shadow",
+          dragging ? "ring-2 ring-accent" : "ring-border focus-within:ring-muted/60",
         )}
       >
         {files.length > 0 && (
@@ -458,6 +440,12 @@ export const Composer = forwardRef<
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
+            if ((e.ctrlKey || e.metaKey) && e.key === "/" && commandButtonRef.current) {
+              e.preventDefault();
+              commandChosen.current = false;
+              setCommandMenuOpen(true);
+              return;
+            }
             if (mentionOptions.length && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
               if (e.key === "Escape") { e.preventDefault(); setMentionDismissed(true); return; }
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -465,15 +453,19 @@ export const Composer = forwardRef<
               }
               if (e.key === "Tab" || e.key === "Enter") { e.preventDefault(); insertMention(mentionOptions[selectedMention].name); return; }
             }
+            if ((commandMatches.length || skillMatches.length) && e.key === "Escape") {
+              e.preventDefault();
+              setMenuDismissed(true);
+              return;
+            }
             if (commandMatches.length && !e.shiftKey) {
-              if (e.key === "Escape") { e.preventDefault(); setMenuDismissed(true); return; }
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault(); setMenuIndex((selectedIndex + (e.key === "ArrowDown" ? 1 : -1) + commandMatches.length) % commandMatches.length); return;
               }
               // A bare "/model" opens the picker instead of sending; the picker shows what is requested and what is allowed.
               const bareModel = e.key === "Enter" && /^\/(?:hermes\s+)?model$/i.test(text.trim());
               if (e.key === "Tab" || bareModel || (e.key === "Enter" && commandMatches[selectedIndex].value !== text.trim())) {
-                if (bareModel) { e.preventDefault(); insertCommand(`${prefix}model`); return; }
+                if (bareModel) { e.preventDefault(); insertCommand(/^\/hermes\s/i.test(text) ? "/hermes model" : "/model"); return; }
                 e.preventDefault(); insertCommand(commandMatches[selectedIndex].value); return;
               }
             }
@@ -487,7 +479,7 @@ export const Composer = forwardRef<
             }
           }}
           placeholder={placeholder}
-          className="block max-h-60 w-full resize-none bg-transparent px-3 py-2 text-base outline-none placeholder:text-subtle"
+          className="block max-h-60 w-full resize-none bg-transparent px-3 py-2 text-base outline-none placeholder:text-muted"
           aria-label="Message"
           role={hermesCommands || mentions.length ? "combobox" : undefined}
           aria-autocomplete={hermesCommands || mentions.length ? "list" : undefined}
@@ -511,20 +503,22 @@ export const Composer = forwardRef<
           </Menu>
           {tools}
           {commands && (
-            <Menu onOpenChange={(open) => {
+            <Menu open={commandMenuOpen} onOpenChange={(open) => {
+              setCommandMenuOpen(open);
               if (open) { commandChosen.current = false; return; }
               // Escape or a click outside returns focus to the button; a choice continues in the message box.
               requestAnimationFrame(() => (commandChosen.current ? taRef.current : commandButtonRef.current)?.focus());
             }}>
-              <Tip label="Commands" side="top">
+              <Tip label="Commands (Ctrl/⌘ /)" side="top">
                 <MenuTrigger asChild>
-                  <button ref={commandButtonRef} type="button" disabled={disabled} aria-label="Commands"
-                    className="flex h-9 w-9 items-center justify-center rounded-full font-mono text-lg font-semibold leading-none text-fg hover:bg-hover disabled:opacity-40">
-                    /
+                  <button ref={commandButtonRef} type="button" disabled={disabled} aria-label="Commands" aria-keyshortcuts="Control+/ Meta+/"
+                    className="flex h-9 min-w-9 items-center justify-center gap-1.5 rounded-full px-2 text-sm text-muted hover:bg-hover hover:text-fg disabled:opacity-40">
+                    <span aria-hidden className="font-mono text-lg font-semibold leading-none">/</span>
+                    <span className="hidden @min-[27rem]/chat-pane:inline">Commands</span>
                   </button>
                 </MenuTrigger>
               </Tip>
-              <MenuContent side="top" align="start" className="max-h-80 w-[min(26rem,calc(100vw-2rem))] overflow-y-auto">
+              <MenuContent side="top" align="start" className="max-h-[min(20rem,var(--radix-dropdown-menu-content-available-height))] w-[min(26rem,calc(100vw-2rem))] overflow-y-auto overscroll-contain">
                 {commandGroups.length ? commandGroups.map(({ group, items }) => (
                   <div key={group} role="group" aria-label={group}>
                     <MenuLabel>{group === "Skills" ? "Skills for this bot" : hermesCommands ? "Hermes controls" : "Commands"}</MenuLabel>
@@ -541,8 +535,8 @@ export const Composer = forwardRef<
                 )) : (
                   <p role="status" className="max-w-xs px-2.5 py-2 text-sm text-muted">No commands are available in this chat. Bots can offer skills here, and Hermes bots offer chat controls.</p>
                 )}
-                <p className="max-w-sm px-2.5 pb-1 pt-1.5 text-xs text-subtle">
-                  {commandGroups.length ? "Choosing one adds it to your message; nothing is sent until you press Enter." : ""}
+                <p className="mt-1 border-t border-border px-2.5 py-2 text-xs text-muted empty:hidden">
+                  {commandGroups.length ? "Choose a command to add it to your draft. Press Enter to send." : ""}
                   {hermesCommands ? ` ${hermesCommands.discoveryNote}` : ""}
                 </p>
               </MenuContent>

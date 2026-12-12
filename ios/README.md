@@ -145,6 +145,12 @@ New chat, not a fake input. The sidebar adds Home while retaining search, projec
 chat actions and the account footer. iPad retains split navigation; native Dynamic
 Type, large touch targets and Reduce Motion remain supported.
 
+Tap **Search chats** to find bots by name or label and search conversation history.
+Tap a result to open it, clear the query to search again, or use the back button
+to close search. The keyboard's Search key hides the keyboard so you can browse
+the results. If history is unavailable, **Try again** keeps the query and local
+bot matches stay available.
+
 **Native settings:** device-only appearance, Live Activities, native account/server/
 session facts and confirmed native sign-out. These do not edit website preferences.
 

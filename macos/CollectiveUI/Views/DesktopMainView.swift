@@ -18,6 +18,9 @@ struct DesktopMainView: View {
         .environment(workspace)
         .tint(PortalTheme.ink)
         .focusedSceneValue(\.desktopWorkspace, workspace)
+        .onChange(of: workspace.showSearch) {
+            if workspace.showSearch { columns = .all }
+        }
         .sheet(isPresented: $workspace.showNewChat) { DesktopNewChatView() }
         .toolbar {
             ToolbarItemGroup {

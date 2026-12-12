@@ -6,9 +6,12 @@ struct DesktopSidebarView: View {
     @Environment(AppModel.self) private var app
     @Environment(DesktopWorkspace.self) private var workspace
 
-    var body: some View {
+    @State private var search = SidebarSearch()
+    @FocusState private var searchFocused: Bool
+
+    private var navigationList: some View {
         @Bindable var app = app
-        List(selection: $app.selection) {
+        return List(selection: $app.selection) {
             Button("Home", systemImage: "house") { app.selection = nil }.buttonStyle(.plain)
             if !app.bots.isEmpty {
                 Section("Bots") {
@@ -74,6 +77,17 @@ struct DesktopSidebarView: View {
                 }
             } else if app.shell == nil { ProgressView("Loading conversations…") }
         }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if search.query.isEmpty {
+                navigationList
+            } else {
+                searchList
+            }
+        }
+        .task(id: search.requestID) { await search.load(using: app.api) }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(PortalTheme.sidebar)
@@ -87,6 +101,7 @@ struct DesktopSidebarView: View {
                 Button("New Chat", systemImage: "square.and.pencil") { workspace.showNewChat = true }
                     .buttonStyle(.plain).help("New chat (⌘N)")
                     .accessibilityIdentifier("sidebar.newChat")
+                searchField
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(16)
             .background(PortalTheme.sidebar)
@@ -105,6 +120,118 @@ struct DesktopSidebarView: View {
         }
     }
 
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Search chats and bots", text: $search.text)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .accessibilityIdentifier("sidebar.search")
+                .onSubmit(openFirstMatch)
+                .onExitCommand {
+                    search.text = ""
+                    searchFocused = false
+                }
+            if !search.text.isEmpty {
+                Button("Clear search", systemImage: "xmark.circle.fill") {
+                    search.text = ""
+                    searchFocused = true
+                }
+                .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(.quaternary, in: .rect(cornerRadius: 8))
+        .overlay {
+            if searchFocused {
+                RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+            }
+        }
+        .help("Search chats and bots (⌘K)")
+        .onChange(of: workspace.showSearch, initial: true) {
+            if workspace.showSearch { searchFocused = true }
+        }
+        .onChange(of: searchFocused) { workspace.showSearch = searchFocused }
+    }
+
+    private var searchList: some View {
+        let bots = search.matchingBots(in: app.shell?.bots ?? [])
+        return List {
+            if !bots.isEmpty {
+                Section("Bots") {
+                    ForEach(bots) { bot in
+                        Button {
+                            openMatch(.bot(botId: bot.id, kind: "home", nonce: bot.id))
+                        } label: {
+                            HStack(spacing: DesktopLayout.rowSpacing) {
+                                BotIdentityView(botId: bot.id, icon: bot.icon, size: 32, activity: activity(bot))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(bot.name).lineLimit(1)
+                                    if let label = bot.label, !label.isEmpty {
+                                        Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .help("Open bot home")
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            switch search.history {
+            case .idle: EmptyView()
+            case .loading: ProgressView("Searching chats…").controlSize(.small)
+            case .failed:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Couldn’t search chats")
+                    Button("Try again", systemImage: "arrow.clockwise", action: search.reload)
+                }
+            case .matches(let results):
+                if !results.isEmpty {
+                    Section("Chats") {
+                        ForEach(results) { result in
+                            Button {
+                                openMatch(.conversation(result.id))
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(result.title.isEmpty ? "Untitled chat" : result.title).lineLimit(2)
+                                    if let snippet = result.snippet, !snippet.isEmpty {
+                                        Text(TextUtilities.stripHTML(snippet))
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else if bots.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("No matching chats or bots")
+                        Text("Try a different name or keyword.").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func openFirstMatch() {
+        if let bot = search.matchingBots(in: app.shell?.bots ?? []).first {
+            openMatch(.bot(botId: bot.id, kind: "home", nonce: bot.id))
+        } else if case .matches(let results) = search.history, let chat = results.first {
+            openMatch(.conversation(chat.id))
+        }
+    }
+
+    private func openMatch(_ route: ChatRoute) {
+        search.text = ""
+        searchFocused = false
+        app.selection = route
+    }
     private func activity(_ bot: TargetOption) -> BotActivity {
         if bot.status == "waiting" { return .approval }
         if bot.status == "working" { return .working }
