@@ -28,8 +28,8 @@ const base = () => ({
   members: ["Researcher", "Writer", "Idle"].map(name => ({ bot: { id: name.toLowerCase(), name, maxSteps: 3 }, app: { id: "app", model: "mock" } })),
   history: [{ id: "question", role: "user", parts: [{ type: "text", text: "Please begin" }] }],
 });
-async function turn(signal?: AbortSignal) {
-  const stream = await runGroupTurn({ ...base(), abortSignal: signal } as Parameters<typeof runGroupTurn>[0]);
+async function turn(signal?: AbortSignal, fixture = base()) {
+  const stream = await runGroupTurn({ ...fixture, abortSignal: signal } as Parameters<typeof runGroupTurn>[0]);
   const reader = stream.getReader(); const chunks = [];
   for (;;) { const { done, value } = await reader.read(); if (done) return chunks; chunks.push(value); }
 }
@@ -52,6 +52,45 @@ describe("real group orchestration with synthetic models", () => {
     expect(f.observed).toEqual([["researcher"], ["writer"]]); expect([...f.active]).toEqual([]);
     expect(chunks.flatMap(chunk => chunk.type === "data-speaker" && "data" in chunk ? [chunk.data] : [])).toMatchObject([{ botId: "researcher" }, { botId: "writer" }]);
     expect(f.close).toHaveBeenCalledTimes(2);
+  });
+  it("keeps a truncated reply visible and counted without acting on its partial handoff", async () => {
+    const fixture = base();
+    fixture.history[0].parts[0].text = "@Researcher and @Idle, check this.";
+    model([
+      [...text("one", "@Writer please"), finishPart("length")],
+      [...text("two", "Checked."), finishPart("stop")],
+    ]);
+    const chunks = await turn(undefined, fixture);
+    expect(f.observed).toEqual([["researcher"], ["idle"]]);
+    expect(chunks.filter(chunk => chunk.type === "data-bot-error")).toEqual([
+      { type: "data-bot-error", data: { botId: "researcher", message: expect.stringMatching(/output limit/i) } },
+    ]);
+    expect(chunks.flatMap(chunk => chunk.type === "text-delta" ? [chunk.delta] : []).join("")).toBe("@Writer pleaseChecked.");
+    expect(chunks.at(-1)).toMatchObject({ type: "finish", messageMetadata: { inputTokens: 6, outputTokens: 4 } });
+  });
+
+  it("keeps the latest request and handoff when a new speaker needs its last step for an answer", async () => {
+    const fixture = base();
+    fixture.history.unshift({ id: "old", role: "user", parts: [{ type: "text", text: "Archived ".repeat(2000) }] });
+    fixture.members[1].bot.maxSteps = 2;
+    const execute = vi.fn(async () => "Found the record");
+    const tools = { lookup: tool({ inputSchema: z.object({}), execute }) };
+    f.build.mockResolvedValue({ warnings: [], skills: [], tools, close: f.close });
+    model([
+      [...text("a", "@Writer check the record"), finishPart("stop")],
+      [{ type: "tool-call", toolCallId: "read-1", toolName: "lookup", input: "{}" }, finishPart("tool-calls")],
+      [...text("b", "Record found."), finishPart("stop")],
+    ]);
+    const chunks = await turn(undefined, fixture);
+    expect(chunks.some(chunk => chunk.type === "data-bot-error")).toBe(false);
+    expect(execute).toHaveBeenCalledTimes(1);
+    const requests = (f.model as MockLanguageModelV4).doStreamCalls;
+    expect(requests).toHaveLength(3);
+    expect(requests[2].tools ?? []).toEqual([]);
+    const prompt = JSON.stringify(requests[2].prompt);
+    expect(prompt).toMatch(/1 older conversation turn/);
+    expect(prompt).toMatch(/Please begin.*@Writer check the record.*Found the record/);
+    expect(prompt).not.toContain("Archived");
   });
   it("lets the group speaker finish after a large tool result and shows the context notice", async () => {
     const tools = { read_log: tool({

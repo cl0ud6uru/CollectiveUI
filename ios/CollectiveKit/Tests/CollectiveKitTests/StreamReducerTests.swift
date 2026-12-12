@@ -241,6 +241,31 @@ final class StreamReducerTests: XCTestCase {
         XCTAssertTrue(reducer.message.hasVisibleContent)
     }
 
+    func testIncompleteToolReplyKeepsResultsAndPartialTextAfterFinish() {
+        var reducer = UIMessageStreamReducer(messageId: "reply")
+        let events = apply(&reducer, [
+            #"{"type":"tool-input-available","toolCallId":"read-1","toolName":"read","input":{}}"#,
+            #"{"type":"tool-output-available","toolCallId":"read-1","output":"Build passed"}"#,
+            #"{"type":"data-notice","data":{"message":"Using available results"},"transient":true}"#,
+            #"{"type":"text-start","id":"t"}"#,
+            #"{"type":"text-delta","id":"t","delta":"Partial answer"}"#,
+            #"{"type":"text-end","id":"t"}"#,
+            #"{"type":"error","errorText":"Output limit reached"}"#,
+            #"{"type":"finish","finishReason":"length"}"#,
+            #"{"type":"data-run-error","data":{"message":"Output limit reached"}}"#,
+        ])
+        XCTAssertTrue(events.contains(.notice("Using available results")))
+        XCTAssertTrue(events.contains(.error("Output limit reached")))
+        XCTAssertTrue(reducer.isFinished)
+        XCTAssertEqual(reducer.message.toolParts.first?.output, .string("Build passed"))
+        XCTAssertEqual(reducer.message.plainText, "Partial answer")
+        XCTAssertEqual(reducer.message.parts.count, 3)
+        guard case .data(let note) = reducer.message.parts.last else {
+            return XCTFail("Expected a saved error after the partial reply")
+        }
+        XCTAssertEqual(note.name, "run-error")
+    }
+
     func testMetadataMergesAndUnknownChunksAreIgnored() {
         var reducer = UIMessageStreamReducer(messageId: "m")
         _ = apply(&reducer, [

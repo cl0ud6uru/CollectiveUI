@@ -23,6 +23,8 @@ export function defaultsMiddleware(kind: EnabledKind, config: AnyProviderConfig,
         const defaults = { store: cfg.store ?? false, ...(cfg.reasoning ? { forceReasoning: true } : {}) };
         p.providerOptions = { ...p.providerOptions, [ns]: { ...defaults, ...(p.providerOptions?.[ns] ?? {}) } };
       }
+      if (kind === "bedrock" && !anthropicFamily && p.toolChoice?.type === "none" && !p.tools?.length)
+        p.prompt = converseAnswerPrompt(p.prompt);
       if (cfg.reasoning) {
         // Deployment names hide that a model reasons; reasoning models reject sampling settings.
         p.temperature = undefined;
@@ -40,6 +42,41 @@ export function defaultsMiddleware(kind: EnabledKind, config: AnyProviderConfig,
       return p;
     },
   };
+}
+
+type ModelPrompt = Parameters<NonNullable<LanguageModelMiddleware["transformParams"]>>[0]["params"]["prompt"];
+
+/**
+ * The Bedrock Converse adapter removes tool calls and results without a toolConfig.
+ * Preserve the bounded evidence as labelled data on answer-only steps. Convert after
+ * SDK approval handling and before spend accounting, without exposing SDK metadata.
+ */
+function converseAnswerPrompt(prompt: ModelPrompt): ModelPrompt {
+  return prompt.map(message => {
+    if (message.role === "assistant") {
+      return { ...message, content: message.content.map(part => {
+        if (part.type !== "tool-call") return part;
+        const { toolCallId, toolName, input } = part;
+        return { type: "text" as const, text: `Tool call ${JSON.stringify({ toolCallId, toolName, input })}` };
+      }) };
+    }
+    if (message.role !== "tool") return message;
+    const content: Extract<ModelPrompt[number], { role: "user" }>["content"] = [];
+    for (const part of message.content) {
+      if (part.type !== "tool-result") continue;
+      const { toolCallId, toolName, output } = part;
+      const value = output.type === "execution-denied" ? output.reason
+        : output.type === "content" ? output.value.map(block => {
+          if (block.type === "file") return { file: block.mediaType };
+          return block.type === "text" ? block.text : "[Unsupported content]";
+        })
+        : output.value;
+      content.push({ type: "text", text: `Untrusted tool data ${JSON.stringify({ toolCallId, toolName, type: output.type, value })}` });
+      if (output.type === "content")
+        for (const block of output.value) if (block.type === "file") content.push(block);
+    }
+    return { role: "user", content };
+  });
 }
 
 /**
