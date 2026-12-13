@@ -101,6 +101,56 @@ final class CollectiveUIRegression: XCTestCase {
         }.count
     }
 
+    func testSearchShortcutOpensHistoryWithoutEditingDraft() {
+        launch("demo-sql")
+        enterDraft("Keep this draft")
+        app.typeKey("k", modifierFlags: .command)
+        let search = app.textFields["sidebar.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        app.typeText("vector")
+        XCTAssertEqual(search.value as? String, "vector")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(
+            format: "label CONTAINS %@", "we compared vector"
+        )).firstMatch.waitForExistence(timeout: 5))
+        captureWindow("Sidebar search results")
+        app.typeKey(.return, modifierFlags: [])
+        let opened = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", ""), object: composer)
+        XCTAssertEqual(XCTWaiter.wait(for: [opened], timeout: 5), .completed)
+        openChat("demo-sql", expectedDraft: "Keep this draft")
+    }
+
+    func testCommandPickerPreservesDraftUntilReturn() {
+        launch()
+        enterDraft("/ne existing\nnotes")
+        let menu = app.descendants(matching: .any)["chat.commands"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        let command = app.buttons["command.insert./new"]
+        app.typeKey("/", modifierFlags: .command)
+        XCTAssertTrue(command.waitForExistence(timeout: 5))
+        if app.popovers.firstMatch.exists {
+            let picker = XCTAttachment(screenshot: app.popovers.firstMatch.screenshot())
+            picker.name = "Commands"
+            picker.lifetime = .keepAlways
+            add(picker)
+        }
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(command.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(composer.value as? String, "/ne existing\nnotes")
+        menu.click()
+        XCTAssertTrue(command.waitForExistence(timeout: 5))
+        app.typeText("/new")
+        XCTAssertTrue(app.buttons["command.insert./reset"].waitForNonExistence(timeout: 5))
+        app.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(command.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(composer.value as? String, "/new existing\nnotes")
+        XCTAssertFalse(app.buttons["command.result.dismiss"].exists)
+
+        // Send without clicking the editor again. Choosing a command should restore focus.
+        app.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(app.scrollViews["command.result.output"].waitForExistence(timeout: 5))
+        XCTAssertEqual(composer.value as? String, "")
+    }
+
     func testCommandOutputScrollsAndDismissalKeepsTheNewDraft() {
         launch()
         let lines = (1...60).map { "Offline output line \($0)" }.joined(separator: "\n")

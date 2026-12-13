@@ -56,6 +56,13 @@ without changing anything. No XcodeGen or third-party app frameworks are needed.
   and local saved drafts/recovery entries. Bot home and new private bot/model chats
   use the existing authorized endpoints. Team Bots retain the web compatibility
   boundary. The new-chat chooser never silently chooses a model.
+- **⌘K** opens the sidebar and focuses **Search chats and bots**. Return opens
+  the first match. Escape clears the search. Bot matches remain available while
+  history loads and if the request fails. **Try again** repeats the same query.
+- Open **Commands** with **⌘/** to filter the current chat's controls and bot
+  skills. Click a command or press Return to insert the first match. This replaces
+  a partial command and keeps the rest of the draft. Press Return in the editor
+  to run it. The composer shows progress while a command runs.
 - Streaming transcript with Markdown/code, explicit Stop, regeneration, direct
   approvals with an optional denial reason, delegated approvals, and an optional
   inspector of current tools and server bot activity. The server remains responsible
@@ -287,7 +294,7 @@ and accessibility snapshots for diagnosis.
 ## Remaining scope
 
 Independent multiwindow navigation/session coordination; Groups lead/activity UI;
-native attachments/import/download/search/inbox; the remaining avatar types;
+native attachments/import/download/inbox; the remaining avatar types;
 voice, microphone and dictation; full website settings/admin parity; transcript
 pagination; app icon, localization and distribution packaging; broader macOS UI
 regressions.

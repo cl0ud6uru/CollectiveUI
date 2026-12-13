@@ -14,16 +14,10 @@ struct SidebarView: View {
     @State private var showBots = false
     @FocusState private var searchFocused: Bool
 
-    @State private var searchText: String = ""
-    @State private var searchResults: [SearchResult] = []
-    @State private var isSearching: Bool = false
+    @State private var search = SidebarSearch()
     @State private var renameTarget: ConversationSummary? = nil
     @State private var renameText: String = ""
     @State private var deleteTarget: ConversationSummary? = nil
-
-    private var trimmedQuery: String {
-        return searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,37 +31,10 @@ struct SidebarView: View {
             .padding(.trailing, 8)
             .padding(.vertical, 4)
 
+            if showSearch { searchField }
             List {
-                Section {
-                    navigationAction("Home", symbol: "house") { model.selection = nil; onClose() }
-                    navigationAction("New chat", symbol: "square.and.pencil") { showCompose = true }
-                    navigationAction("Search chats", symbol: "magnifyingglass") {
-                        showSearch = true
-                        searchFocused = true
-                    }
-                    navigationAction("Bots", symbol: "square.grid.2x2") { showBots = true }
-                    navigationAction("Inbox", symbol: "bell", count: model.inboxUnread) { showInbox = true }
-                    if showSearch || !searchText.isEmpty {
-                        HStack(spacing: 8) {
-                            Image(systemName: "magnifyingglass").foregroundStyle(PortalTheme.muted)
-                            TextField("Search chats", text: $searchText)
-                                .focused($searchFocused)
-                                .submitLabel(.search)
-                            Button {
-                                searchText = ""
-                                showSearch = false
-                                searchFocused = false
-                            } label: { Image(systemName: "xmark.circle.fill") }
-                            .accessibilityLabel("Clear search")
-                        }
-                        .padding(8)
-                        .background(PortalTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-
-                if trimmedQuery.isEmpty {
+                if !showSearch { navigationActions }
+                if search.query.isEmpty {
                     botsSection
                     projectsSection
                     chatsSections
@@ -79,6 +46,7 @@ struct SidebarView: View {
             .listStyle(.plain)
             .environment(\.defaultMinListRowHeight, 44)
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .refreshable { await model.refreshShell() }
 
             Divider().overlay(PortalTheme.border)
@@ -103,7 +71,7 @@ struct SidebarView: View {
         }
         .background(PortalTheme.sidebar)
         .sheet(isPresented: $showBots) { botDirectory }
-        .task(id: searchText) { await runSearch() }
+        .task(id: search.requestID) { await search.load(using: model.api) }
         .onAppear {
             #if DEBUG
             applyDemoSearch()
@@ -129,6 +97,58 @@ struct SidebarView: View {
         } message: { _ in
             Text("This chat will be permanently deleted.")
         }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 4) {
+            Button(action: closeSearch) {
+                Label("Close search", systemImage: "chevron.backward")
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            TextField("Search chats and bots", text: $search.text)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .onSubmit { searchFocused = false }
+                .onKeyPress(.escape) {
+                    closeSearch()
+                    return .handled
+                }
+            if !search.text.isEmpty {
+                Button {
+                    search.text = ""
+                    searchFocused = true
+                } label: {
+                    Label("Clear search", systemImage: "xmark.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .foregroundStyle(PortalTheme.muted)
+            }
+        }
+        .buttonStyle(.plain)
+        .background(PortalTheme.surfaceSecondary, in: .rect(cornerRadius: 10))
+        .padding(.horizontal, 12)
+    }
+
+    private var navigationActions: some View {
+        Section {
+            navigationAction("Home", symbol: "house") { model.selection = nil; onClose() }
+            navigationAction("New chat", symbol: "square.and.pencil") { showCompose = true }
+            navigationAction("Search chats", symbol: "magnifyingglass") {
+                showSearch = true
+                searchFocused = true
+            }
+            .keyboardShortcut("k")
+            navigationAction("Bots", symbol: "square.grid.2x2") { showBots = true }
+            navigationAction("Inbox", symbol: "bell", count: model.inboxUnread) { showInbox = true }
+        }
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
     }
 
     private var accountFooter: some View {
@@ -318,29 +338,60 @@ struct SidebarView: View {
 
     @ViewBuilder
     private var searchSection: some View {
-        Section {
-            if isSearching && searchResults.isEmpty {
-                HStack {
-                    Spacer()
-                    ProgressView()
-                    Spacer()
-                }
-            } else if searchResults.isEmpty {
-                Text("No matching chats")
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(searchResults) { result in
+        let bots = search.matchingBots(in: model.shell?.bots ?? [])
+        if !bots.isEmpty {
+            Section("Bots") {
+                ForEach(bots) { bot in
                     Button {
-                        model.openConversation(result.conversationId)
-                        onClose()
-                    } label: { SearchResultRow(result: result).contentShape(Rectangle()) }
+                        closeSearch()
+                        openDirectoryBot(bot, kind: "home")
+                    } label: {
+                        BotRow(bot: bot, showLabel: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityHint("Opens this bot's home conversation")
                     .buttonStyle(.plain)
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
                 }
             }
-        } header: {
-            Text("Search results")
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+        }
+        switch search.history {
+        case .idle: EmptyView()
+        case .loading: ProgressView("Searching chats…")
+        case .failed:
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Couldn’t search chats")
+                Button("Try again", systemImage: "arrow.clockwise", action: search.reload)
+                    .frame(minHeight: 44)
+            }
+            .listRowBackground(Color.clear)
+        case .matches(let results):
+            if !results.isEmpty {
+                Section("Chats") {
+                    ForEach(results) { result in
+                        Button {
+                            closeSearch()
+                            model.openConversation(result.conversationId)
+                            onClose()
+                        } label: {
+                            SearchResultRow(result: result)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+            } else if bots.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("No matching chats or bots")
+                    Text("Try a different name or keyword.").font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Color.clear)
+            }
         }
     }
 
@@ -367,37 +418,15 @@ struct SidebarView: View {
     private func applyDemoSearch() {
         guard DemoMode.isEnabled, model.isDemoSession, DemoMode.screen == "search", !DemoRuntime.searchApplied else { return }
         DemoRuntime.searchApplied = true
-        searchText = "vector"
+        showSearch = true
+        search.text = "vector"
     }
     #endif
 
-    private func runSearch() async {
-        let query = trimmedQuery
-        guard !query.isEmpty else {
-            searchResults = []
-            isSearching = false
-            return
-        }
-        isSearching = true
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        if Task.isCancelled {
-            return
-        }
-        guard let api = model.api else {
-            isSearching = false
-            return
-        }
-        do {
-            let results = try await api.search(query: query)
-            var seen = Set<String>()
-            searchResults = results.filter { seen.insert($0.conversationId).inserted }
-        } catch {
-            if error.isCancellation {
-                return
-            }
-            searchResults = []
-        }
-        isSearching = false
+    private func closeSearch() {
+        search.text = ""
+        searchFocused = false
+        showSearch = false
     }
 }
 
@@ -424,8 +453,10 @@ struct InboxIcon: View {
 @MainActor
 struct BotRow: View {
     let bot: TargetOption
+    var showLabel = false
 
     private var subtitle: String? {
+        if showLabel, let label = bot.label, !label.isEmpty { return label }
         if bot.status == "waiting" { return "Needs your approval" }
         if bot.status == "working" { return "Working…" }
         if let preview = bot.preview, !preview.isEmpty {
@@ -512,7 +543,7 @@ struct SearchResultRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(result.title.isEmpty ? "Untitled chat" : result.title)
-                .lineLimit(1)
+                .lineLimit(2)
             if let snippet = result.snippet, !snippet.isEmpty {
                 Text(TextUtilities.stripHTML(snippet))
                     .font(.footnote)

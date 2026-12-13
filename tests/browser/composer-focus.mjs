@@ -22,7 +22,7 @@ const initialRows=query.has('saved')?[
  {id:'answer',parentId:'question',createdAt:2,feedback:null,message:{id:'answer',role:'assistant',parts:[{type:'text',text:'Earlier answer'}]}}
 ]:[];
 window.commands=[];
-function LocalComposer(){return <Composer busy={false} commands={[]} onStop={()=>{}} onSend={(text,files)=>new Promise(resolve=>{window.commands.push({text,files});window.finishCommand=(accepted=false)=>resolve(accepted);})}/>;}
+function LocalComposer(){return <Composer busy={false} skills={[{slug:'notes',name:'Notes',description:'Summarize notes'}]} commands={[{value:'/new',group:'Commands',description:'Start a fresh chat'}]} onStop={()=>{}} onSend={(text,files)=>new Promise(resolve=>{window.commands.push({text,files});window.finishCommand=(accepted=false)=>resolve(accepted);})}/>;}
 createRoot(document.getElementById('root')).render(<React.StrictMode><Tooltip.Provider><button id="elsewhere">Other control</button><div id="blank">Nonfocusable area</div>{query.has('command')?<LocalComposer/>:<ShellProvider user={{id:'fixture',name:'Fixture',isAdmin:false,canCreateBots:false}} branding={{appName:'CollectiveUI',welcomeText:'Synthetic chat',logoEmoji:''}} bots={[]} apps={[target]} conversations={[]} folders={[]} inboxUnread={0}><Chat embedded conversationId="synthetic-focus-chat" isNew={!query.has('saved')} target={target} initialRows={initialRows} initialLeafId={initialRows.at(-1)?.id??null}/></ShellProvider>}</Tooltip.Provider></React.StrictMode>);
 `, resolveDir: root, loader: 'tsx' },
   bundle: true, outfile: path.join(dir, 'app.js'), write: false, jsx: 'automatic',
@@ -187,6 +187,30 @@ try {
     assert.equal(requests.length, 0); await expect(input).toBeFocused();
     await input.press('Enter'); await expect.poll(() => requests.length).toBe(1); assert.equal(requests[0].request().postDataJSON().message.parts[0].text, 'First line\nA');
     await expect(input).toBeFocused(); await finish();
+  });
+  await check('both message copy buttons have accessible names', async ({ page, load }) => {
+    await load('?saved');
+    await expect(page.getByRole('button', { name: 'Copy message' })).toHaveCount(2);
+  });
+  await check('Escape closes bot skill suggestions without changing the draft', async ({ page, input, load }) => {
+    await load('?command');
+    await input.fill('/no');
+    const skill = page.getByRole('button', { name: /Summarize notes/ });
+    await expect(skill).toBeVisible();
+    await input.press('Escape');
+    await expect(skill).toHaveCount(0);
+    await expect(input).toHaveValue('/no');
+    await input.press('t');
+    await expect(skill).toBeVisible();
+  });
+  await check('command shortcut inserts into the draft without sending', async ({ page, input, load }) => {
+    await load('?command');
+    await input.fill('/ne existing\nnotes');
+    await input.press('Control+/');
+    await page.getByRole('menuitem', { name: /Start a fresh chat/ }).click();
+    await expect(input).toHaveValue('/new existing\nnotes');
+    await expect(input).toBeFocused();
+    assert.deepEqual(await page.evaluate(() => window.commands), []);
   });
   for (const move of [false, true]) await check(`async rejected command retains draft and respects moved=${move}`, async ({ page, input, send, other, load }) => {
     await load('?command'); await input.fill('Synthetic command'); await send.click();

@@ -8,6 +8,7 @@ private let chatBottomAnchor = "chat-bottom-anchor"
 struct ChatView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
     @State private var model: ChatModel
     @State private var scrollPolicy = ChatScrollPolicy()
@@ -24,11 +25,16 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("chat.header")
-                .padding(.bottom, 8)
-            messageList
+            // Messages draw up to the status bar, but selection and scrolling stay below the controls.
+            GeometryReader { area in
+                VStack(spacing: 0) {
+                    header.zIndex(1)
+                    messageList
+                }
+                .padding(.top, area.safeAreaInsets.top)
+                .clipped()
+                .ignoresSafeArea(.container, edges: .top)
+            }
             bottomBar
         }
         .background(PortalTheme.background)
@@ -70,78 +76,119 @@ struct ChatView: View {
         }
     }
 
+    private var showsVoice: Bool {
+        !model.isReadOnly && !model.isUnavailable && !model.isGroup
+    }
+
+    private var centeredBot: Bool {
+        model.target?.kind == "bot" && verticalSizeClass != .compact && !dynamicTypeSize.isAccessibilitySize
+    }
+
     private var header: some View {
-        ZStack(alignment: .top) {
-            HStack(spacing: 8) {
-                Button(action: onOpenSidebar) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44)
-                }
-                .buttonStyle(.plain).modifier(ChatGlass(cornerRadius: 22))
+        HStack(alignment: centeredBot ? .top : .center, spacing: 6) {
+            Button(action: onOpenSidebar) { headerIcon("chevron.backward") }
+                .glassEffect(.regular.interactive(), in: .circle)
                 .accessibilityLabel("Open sidebar")
-                .accessibilityActivationPoint(.center)
-                if let group = model.target, group.kind == "group" {
-                    GroupChatHeader(group: group)
-                } else if !model.usesBubbles || compactHeader {
-                    if model.usesBubbles {
-                        BotIdentityView(botId: model.target?.id, icon: model.assistantIcon, size: 32, activity: model.avatarActivity)
-                    }
-                    Text(model.target?.name ?? model.displayTitle)
-                        .font(.subheadline.weight(.medium)).lineLimit(compactHeader ? 2 : 1)
-                        .accessibilityLabel(model.assistantName + ", " + model.statusLabel)
-                }
-                Spacer(minLength: 4)
-                if !model.isReadOnly && !model.isUnavailable && !model.isGroup {
-                    Button("Start voice", systemImage: "waveform") { model.startVoice() }
-                        .labelStyle(.iconOnly).frame(width: 44, height: 44)
-                        .buttonStyle(.plain).modifier(ChatGlass(cornerRadius: 22))
+                .modifier(SidebarActivityBadge(chat: model))
+                // Balance the two trailing buttons without expanding the back button's hit area.
+                .frame(width: centeredBot && showsVoice ? 88 : 44, alignment: .leading)
+            if let group = model.target, group.kind == "group" {
+                GroupChatHeader(group: group)
+            } else if model.target?.kind == "bot" {
+                botDetailsButton
+                    .frame(maxWidth: .infinity, alignment: centeredBot ? .center : .leading)
+            } else {
+                Text(model.target?.name ?? model.displayTitle)
+                    .font(.headline).lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel(model.assistantName + ", " + model.statusLabel)
+            }
+            HStack(spacing: 0) {
+                if showsVoice {
+                    Button(action: model.startVoice) { headerIcon("waveform") }
+                        .accessibilityLabel("Start voice")
                         .disabled(model.isLoading || model.isStreaming || model.target == nil)
                         .accessibilityIdentifier("chat.voice")
                 }
                 if model.target?.kind == "bot" {
                     Menu {
-                        Button { showHistory = true } label: { Label("Chat history", systemImage: "clock") }
-                        Button { showDetails = true } label: { Label("Bot details", systemImage: "info.circle") }
+                        Button("Chat history", systemImage: "clock") { showHistory = true }
+                        Button("Bot details", systemImage: "info.circle") { showDetails = true }
                     } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 20, weight: .semibold))
-                            .frame(width: 44, height: 44)
+                        headerIcon("ellipsis")
                     }
-                    .buttonStyle(.plain).modifier(ChatGlass(cornerRadius: 22))
                     .accessibilityLabel("Chat options")
                 }
             }
-            .padding(.horizontal, 16)
-            if model.usesBubbles && model.target?.kind != "group" && !compactHeader {
-                VStack(spacing: -2) {
-                    BotIdentityView(botId: model.target?.id, icon: model.assistantIcon, size: 48, activity: model.avatarActivity)
-                        .zIndex(1)
-                    Button { showDetails = true } label: {
-                        VStack(spacing: 2) {
-                            HStack(spacing: 4) {
-                                Text(model.assistantName).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(PortalTheme.muted)
-                            }
-                            Text(model.statusLabel).font(.caption).foregroundStyle(statusColor).lineLimit(1)
-                        }
-                        .padding(.horizontal, 14).padding(.vertical, 6)
-                        .frame(minHeight: 44)
-                        .modifier(ChatGlass(cornerRadius: 24))
+            .glassEffect(.regular, in: .capsule)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(PortalTheme.ink)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.header")
+        .background {
+            if centeredBot && !reduceTransparency {
+                // Keep text behind the status bar blurred, then fade to clear at the name.
+                Rectangle().fill(.thinMaterial)
+                    .mask {
+                        LinearGradient(colors: [.black, .black, .black.opacity(0.9), .clear],
+                                       startPoint: .top, endPoint: .bottom)
                     }
-                    .buttonStyle(.plain).accessibilityLabel("Bot details")
-                    .accessibilityValue(model.assistantName + ", " + model.statusLabel)
-                }
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 116)
-                .padding(.bottom, 4)
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
+            } else {
+                PortalTheme.background.ignoresSafeArea(edges: .top)
             }
         }
-        .foregroundStyle(PortalTheme.ink)
-        .padding(.top, 2)
     }
 
-    private var compactHeader: Bool {
-        dynamicTypeSize.isAccessibilitySize || verticalSizeClass == .compact
+    private func headerIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.title3.weight(.medium))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .frame(width: 44, height: 44)
+            .contentShape(.rect)
+    }
+
+    private var botDetailsButton: some View {
+        let activity = model.avatarActivity
+        return Button { showDetails = true } label: {
+            Group {
+                if centeredBot {
+                    VStack(spacing: 0) {
+                        BotIdentityView(botId: model.target?.id, icon: model.assistantIcon, size: 42, activity: activity)
+                            .frame(height: 46)
+                        HStack(spacing: 5) {
+                            if activity == .working {
+                                Circle().fill(statusColor).frame(width: 7, height: 7)
+                            } else if activity != .idle {
+                                Image(systemName: activity == .approval ? "hand.raised.fill" : "exclamationmark.circle.fill")
+                                    .foregroundStyle(statusColor)
+                            }
+                            Text(model.assistantName).minimumScaleFactor(0.9)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 11).padding(.vertical, 5)
+                        .glassEffect(.regular.tint(PortalTheme.surfaceSecondary.opacity(0.55)), in: .capsule)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        BotIdentityView(botId: model.target?.id, icon: model.assistantIcon, size: 38, activity: activity)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(model.assistantName).font(.headline)
+                            Text(model.statusLabel).font(.caption).foregroundStyle(statusColor)
+                        }
+                    }
+                }
+            }
+            .lineLimit(1)
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .accessibilityLabel("Bot details")
+        .accessibilityValue(model.assistantName + ", " + model.statusLabel)
     }
 
     private var statusColor: Color {
@@ -182,6 +229,7 @@ struct ChatView: View {
                 VStack(spacing: 16) {
                     BotIdentityView(botId: model.target?.id, icon: model.assistantIcon, size: 84)
                     Text(model.assistantName).font(.title2.weight(.semibold))
+                    Text(model.statusLabel).foregroundStyle(statusColor)
                     if let detail = model.target?.detail { Text(detail).foregroundStyle(PortalTheme.muted) }
                 }
                 .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(24)
@@ -200,6 +248,8 @@ struct ChatView: View {
                         .frame(width: viewport.size.width)
                 }
                 .accessibilityIdentifier("chat.transcript")
+                .scrollClipDisabled(centeredBot && !reduceTransparency)
+                .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollDismissesKeyboard(.interactively)
                 .onScrollGeometryChange(for: CGFloat.self) { geometry in
                     max(0, geometry.contentSize.height - geometry.visibleRect.maxY)
@@ -232,6 +282,12 @@ struct ChatView: View {
                 }
                 .onChange(of: model.scrollToken) { _, _ in
                     if !userIsScrolling && scrollPolicy.shouldScroll(for: model.scrollReason) {
+                        proxy.scrollTo(chatBottomAnchor, anchor: .bottom)
+                    }
+                }
+                .onChange(of: model.inlineError) { _, error in
+                    // Recovery actions can arrive after the last streamed content.
+                    if error != nil && scrollPolicy.shouldScroll(for: .content) {
                         proxy.scrollTo(chatBottomAnchor, anchor: .bottom)
                     }
                 }

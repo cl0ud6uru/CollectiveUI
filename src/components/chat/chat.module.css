@@ -38,11 +38,15 @@
   pointer-events: auto;
 }
 
-.scroller {
-  margin-top: calc(-1 * var(--bot-chat-header-height, 0px));
-  scroll-padding-top: calc(var(--bot-chat-header-height, 0px) + 1rem);
-}
+/* On narrow panes the controls have their own row. Reserve that space so
+   the bot name never sits on top of the first visible lines of a reply. */
+@container chat-pane (width >= 50rem) {
+  .scroller {
+    margin-top: calc(-1 * var(--bot-chat-header-height, 0px));
+    scroll-padding-top: calc(var(--bot-chat-header-height, 0px) + 1rem);
+  }
 
-.messages {
-  padding-top: calc(var(--bot-chat-header-height, 0px) + 1rem);
+  .messages {
+    padding-top: calc(var(--bot-chat-header-height, 0px) + 1rem);
+  }
 }

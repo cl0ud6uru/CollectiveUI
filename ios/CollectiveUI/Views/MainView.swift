@@ -107,11 +107,7 @@ struct MainView: View {
         ChatDetailView(route: model.selection, onOpenSidebar: openSidebar, onCompose: { showCompose = true })
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(PortalTheme.background)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if sizeClass == .regular ? columnVisibility == .detailOnly : !sidebarOpen {
-                    BotWorkRail(bots: model.bots, onOpenSidebar: openSidebar)
-                }
-            }
+            .environment(\.isSidebarCollapsed, sizeClass == .regular ? columnVisibility == .detailOnly : !sidebarOpen)
     }
 
     private func openSidebar() {
@@ -169,6 +165,7 @@ struct ChatDetailView: View {
             VStack(spacing: 0) {
                 HStack {
                     PortalIconButton(label: "Open sidebar", symbol: "line.3.horizontal", action: onOpenSidebar)
+                        .modifier(SidebarActivityBadge())
                     Text(app.appName).font(.subheadline.weight(.medium))
                     Spacer()
                     PortalIconButton(label: "New chat", symbol: "square.and.pencil", action: onCompose)
@@ -246,6 +243,7 @@ struct BotChatOpener: View {
                 VStack {
                     HStack {
                         PortalIconButton(label: "Open sidebar", symbol: "line.3.horizontal", action: onOpenSidebar)
+                            .modifier(SidebarActivityBadge())
                         Spacer()
                     }.padding(.horizontal, 8)
                     Spacer()

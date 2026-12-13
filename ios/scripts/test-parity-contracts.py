@@ -30,14 +30,16 @@ class ParityContracts(unittest.TestCase):
         self.assertIn('set -euo pipefail', script)
         self.assertNotIn('::warning::Scenario failed', script)
 
-    def test_web_palette_and_nonoverlapping_chat_flow(self):
+    def test_web_palette_and_native_chat_scroll_edge(self):
         theme = source('CollectiveUI/Support/PortalTheme.swift')
         self.assertIn('adaptive("ffffff", "181818")', theme)
         self.assertIn('adaptive("f0f0f0", "262626")', theme)
         chat = source('CollectiveUI/Chat/ChatView.swift')
         self.assertIn('.accessibilityIdentifier("chat.header")', chat)
         self.assertNotIn('.mask(alignment: .top)', chat)
-        self.assertLess(chat.index('header\n'), chat.index('messageList\n'))
+        self.assertLess(chat.index('header.zIndex(1)'), chat.index('messageList\n'))
+        self.assertIn('.scrollClipDisabled(centeredBot && !reduceTransparency)', chat)
+        self.assertIn('.scrollEdgeEffectStyle(.soft, for: .top)', chat)
         self.assertNotIn('headerHeight + 20', chat)
         composer = source('CollectiveUI/Chat/ComposerView.swift')
         self.assertIn('"Ask anything"', composer)
@@ -105,10 +107,13 @@ class ParityContracts(unittest.TestCase):
 
     def test_header_geometry_requires_real_elements(self):
         ui = source('UITests/CollectiveUIRegression.swift')
-        test = ui.split('func testChatHeaderNeverOverlapsTheTranscriptViewport()')[1].split('func testDrafts')[0]
+        test = ui.split('func testFloatingChatHeaderClearsFirstMessageAndKeepsControlsReachable()')[1].split('func testDrafts')[0]
         self.assertIn('transcript.waitForExistence(timeout: 5)', test)
         self.assertIn('XCTAssertGreaterThan(header.frame.height, 0)', test)
         self.assertIn('XCTAssertGreaterThan(transcript.frame.height, 0)', test)
+        self.assertIn('first.waitForExistence(timeout: 5)', test)
+        self.assertIn('XCTAssertGreaterThanOrEqual(transcript.frame.minY, header.frame.maxY)', test)
+        self.assertIn('XCTAssertGreaterThanOrEqual(first.frame.minY, header.frame.maxY', test)
 
 if __name__ == '__main__':
     unittest.main()
