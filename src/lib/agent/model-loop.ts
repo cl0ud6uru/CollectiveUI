@@ -29,7 +29,8 @@ type LoopOptions = {
   maxSteps: number;
   native?: ResumeState["native"];
   firstTools?: string[];
-  authorizeDelegation?: () => Promise<void>;
+  answerOnly?: boolean;
+  authorizeDispatch?: () => Promise<void>;
   group?: { turnStarts?: ReadonlySet<number>; mergeTurns: (messages: ModelMessage[]) => ModelMessage[] };
   abortSignal?: AbortSignal;
   onNotice: (message: string) => void;
@@ -60,9 +61,9 @@ export function streamAgentReply(options: LoopOptions) {
     maxOutputTokens: budget.outputReserveTokens,
     timeout: toolset.timeout,
     abortSignal,
-    ...(toolset.nativeSearch || options.authorizeDelegation ? { maxRetries: 0 } : {}),
+    ...(toolset.nativeSearch || options.authorizeDispatch ? { maxRetries: 0 } : {}),
     prepareStep: async ({ stepNumber, initialMessages, responseMessages }) => {
-      await options.authorizeDelegation?.();
+      await options.authorizeDispatch?.();
       // The SDK carries a prepareStep override forward. Rebuild from its original messages and
       // settled responses so a previous excerpt can expand again when tool schemas drop out.
       const messages = [...initialMessages, ...responseMessages];
@@ -85,7 +86,7 @@ export function streamAgentReply(options: LoopOptions) {
       // use the last remaining call for synthesis, including when resuming an approval.
       let bounded;
       let notice: string | undefined;
-      if (hasResults && stepNumber + 1 === maxSteps) {
+      if (options.answerOnly || (hasResults && stepNumber + 1 === maxSteps)) {
         bounded = await prepareAnswer();
       } else {
         try {

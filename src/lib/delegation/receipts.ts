@@ -3,6 +3,7 @@ import { assertTaskExecution } from "./store";
 import type { DbOrTx, Tx } from "@/db";
 import { agentRuns, delegatedTasks } from "@/db/schema";
 import type { PortalUIMessage } from "@/lib/chat/store";
+import { withoutAppReference } from "@/lib/mcp/apps-contract";
 import type { EventDraft } from "@/lib/runs/types";
 
 /** Only a server-owned assignment matching this exact parent call can receive an acknowledgment. */
@@ -54,15 +55,17 @@ export async function receiveGroupResults(tx: Tx, userId: string, conversationId
       p.output = { status: "error", error: "The assignment is no longer authorized to return a result." };
 }
 
-/** Links are private execution metadata, never authority carried through shared/copy transcripts. */
+/** Shared views and copies keep the public result but never the owner's task or widget links. */
 export function stripTaskLinks(parts: unknown[]): unknown[] {
   return parts.map(p => {
     if (!p || typeof p !== "object") return p;
     const part = p as Record<string, unknown>;
-    if (!part.output || typeof part.output !== "object" || !("taskId" in part.output)) return p;
-    const { taskId: _task, conversationId: _conversation, ...output } = part.output as Record<string, unknown>;
-    void _task; void _conversation;
-    return { ...part, output };
+    if (!part.output || typeof part.output !== "object") return p;
+    if (!("taskId" in part.output))
+      return "_mcpApp" in part.output ? { ...part, output: withoutAppReference(part.output) } : p;
+    const { taskId: _task, conversationId: _conversation, apps: _apps, ...output } = part.output as Record<string, unknown>;
+    void _task; void _conversation; void _apps;
+    return { ...part, output: withoutAppReference(output) };
   });
 }
 

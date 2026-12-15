@@ -1,4 +1,5 @@
 "use client";
+import { AppActionChatTransport } from "@/lib/chat/app-action-transport";
 import { HermesNativeControls } from "./hermes-native-controls";
 import { HermesTeamChatControls } from "./hermes-team-chat-controls";
 
@@ -8,7 +9,7 @@ import { indexMessageBranches } from "@/lib/chat/branches";
 import { chatSendFetch } from "@/lib/chat/send-fetch";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport, isToolUIPart, lastAssistantMessageIsCompleteWithApprovalResponses } from "ai";
+import { isToolUIPart, lastAssistantMessageIsCompleteWithApprovalResponses } from "ai";
 import { toast } from "sonner";
 import { ArrowDown, Eye, Menu as MenuIcon, Monitor, PanelRightClose, PanelRightOpen, SquarePen } from "lucide-react";
 import { grantToolForBot, setConversationLeaf, setMessageFeedback } from "@/app/(chat)/actions";
@@ -58,7 +59,7 @@ export type TreeRow = {
 };
 
 type RequestAdmission = {
-  kind: "message" | "approval" | "regenerate";
+  kind: "message" | "approval" | "regenerate" | "appAction";
   responseReceived: boolean;
   succeeded: boolean;
   messageId?: string;
@@ -122,6 +123,8 @@ export function Chat({
   const [persisted, setPersisted] = useState(!isNew);
   const retryController = useRef<AbortController | null>(null);
   const [checkingRetry, setCheckingRetry] = useState(false);
+  const appConfirmationInFlight = useRef(false);
+  const [confirmingAppAction, setConfirmingAppAction] = useState(false);
   useEffect(() => () => retryController.current?.abort(), []);
   const [stopState, setStopState] = useState<"idle" | "pending" | "unconfirmed">("idle");
   const stopAttempt = useRef<Promise<boolean> | null>(null);
@@ -244,7 +247,7 @@ export function Chat({
 
   const transport = useMemo(
     () =>
-      new DefaultChatTransport<PortalUIMessage>({
+      new AppActionChatTransport({
         api: "/api/chat",
         fetch: async (input, init) => {
           const admission = init?.method?.toUpperCase() === "POST" ? requestAdmission.current : null;
@@ -260,6 +263,10 @@ export function Chat({
         prepareSendMessagesRequest: ({ messages, trigger, body }) => {
           const base = { ...body, conversationId };
           const last = messages[messages.length - 1];
+          if (body?.appAction) {
+            requestAdmission.current = { kind: "appAction", responseReceived: false, succeeded: false, body };
+            return { body: base };
+          }
           requestAdmission.current = {
             kind: trigger === "regenerate-message" ? "regenerate" : last?.role === "assistant" ? "approval" : "message",
             responseReceived: false, succeeded: false, messageId: last?.id, body,
@@ -397,7 +404,7 @@ export function Chat({
   const chatStreamingRef = useRef(streamingBusy);
   useEffect(() => { chatStreamingRef.current = streamingBusy; }, [streamingBusy]);
   const awaitingTasks = hasPendingAsyncTasks(messages.at(-1));
-  const busy = streamingBusy || awaitingTasks || stopState !== "idle";
+  const busy = streamingBusy || confirmingAppAction || awaitingTasks || stopState !== "idle";
   const streamStatusRef = useRef(status);
   useEffect(() => { streamStatusRef.current = status; }, [status]);
 
@@ -636,7 +643,7 @@ export function Chat({
   }
   async function send(text: string, files: UploadedFile[], selectedReply = replyTo, ownedMention = composerRef.current?.getReplyMention() ?? null): Promise<boolean> {
     if (searchPendingRef.current) return false;
-    if (stopState !== "idle" || retryAdmission || retryController.current) return false;
+    if (stopState !== "idle" || retryAdmission || retryController.current || appConfirmationInFlight.current) return false;
     if (!target || unavailable) { toast.error("Pick a model or bot first"); return false; }
     const parsed = parseHermesInput(text);
     const localFresh = target.kind === "bot" && parsed.kind === "command" && ["new", "reset"].includes(parsed.name);
@@ -658,8 +665,47 @@ export function Chat({
     return true;
   }
 
+  const appResults = useRef<{ instanceId: string; actionId: string }[]>([]);
+  const appActionsSeen = useRef(new Set<string>());
+  const [, refreshAppResults] = useState(0);
+  // resumeStream waits for headers before setting submitted. Lock the composer
+  // and the queue during that gap, including when a user retries an action.
+  const confirmAppAction = useCallback(async (body: Record<string, unknown>) => {
+    if (appConfirmationInFlight.current) return;
+    appConfirmationInFlight.current = true;
+    setConfirmingAppAction(true);
+    try {
+      await resumeStream({ body });
+    } finally {
+      appConfirmationInFlight.current = false;
+      setConfirmingAppAction(false);
+    }
+  }, [resumeStream]);
+  useEffect(() => {
+    const receive = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (detail?.conversationId !== conversationId || typeof detail.actionId !== "string" || typeof detail.instanceId !== 'string' || appActionsSeen.current.has(detail.actionId)) return;
+      appActionsSeen.current.add(detail.actionId);
+      appResults.current.push({ instanceId: detail.instanceId, actionId: detail.actionId });
+      refreshAppResults(v => v + 1);
+    };
+    window.addEventListener("mcp-app-action", receive);
+    return () => window.removeEventListener("mcp-app-action", receive);
+  }, [conversationId]);
+  useEffect(() => {
+    if (status === "ready" && lastMessage?.role === "assistant" && !busy && !awaitingApproval && !unavailable &&
+        !searchPendingRef.current && !checkingRetry && !retryController.current && !appConfirmationInFlight.current && appResults.current.length) {
+      void confirmAppAction({ parentId: lastMessage.id, appAction: appResults.current.shift()! });
+    }
+  });
+
   async function retryReply() {
     if (retryController.current || searchPendingRef.current || stopTarget.current) return;
+    // A write has already happened. Only replay its idempotent confirmation.
+    if (status === "error" && failedAdmission?.kind === "appAction") {
+      if (failedAdmission.body) await confirmAppAction(failedAdmission.body);
+      return;
+    }
     if ((!retryAdmission && !savedGroupPrompt) || !failedMessage) {
       cancelReply();
       await regenerate({ body: targetBody });
@@ -971,7 +1017,7 @@ export function Chat({
                         void setMessageFeedback(conversationId, m.id, v);
                       }}
                       onRegenerate={
-                        busy || unavailable || searchPending || retryAdmission
+                        busy || unavailable || searchPending || retryAdmission || messages[i - 1]?.role !== "user"
                           ? undefined
                           : () => {
                               if (searchPendingRef.current) return;
@@ -1008,7 +1054,7 @@ export function Chat({
                         Open settings
                       </Link>
                     )}
-                    <button disabled={unavailable || searchPending || checkingRetry || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => void retryReply()}>
+                    <button disabled={unavailable || searchPending || checkingRetry || confirmingAppAction || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => void retryReply()}>
                       {retryAdmission?.kind === "regenerate" ? "Reload saved reply" : "Retry"}
                     </button>
                   </div>
@@ -1041,9 +1087,9 @@ export function Chat({
                 onSend={send}
                 onStop={stopReply}
                 voiceActive={voiceActive}
-                busy={busy}
+                busy={busy && (!confirmingAppAction || streamingBusy)}
                 stopping={stopState === "pending"}
-                sendDisabled={stopState !== "idle" || !!retryAdmission || checkingRetry}
+                sendDisabled={stopState !== "idle" || !!retryAdmission || checkingRetry || confirmingAppAction}
                 disabled={!target || unavailable || searchPending}
                 skills={skills}
                 hermesCommands={hermesCommands}

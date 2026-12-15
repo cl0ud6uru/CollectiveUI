@@ -106,6 +106,27 @@ final class ChatRecoveryTests: XCTestCase {
         XCTAssertEqual(fixture.postCount, 1)
     }
 
+    func testAppConfirmationCannotRegenerateTheOriginalRequest() {
+        let model = chat()
+        model.messages = [UIMessage(id: "prompt", role: .user), UIMessage(id: "draft", role: .assistant)]
+        XCTAssertTrue(model.canRegenerate)
+
+        let confirmation = UIMessage(id: "confirmation", role: .assistant, parts: [.text(TextPart(text: "Note posted."))])
+        model.messages.append(confirmation)
+        XCTAssertFalse(model.canRegenerate)
+        model.regenerate(assistantMessageId: confirmation.id)
+        XCTAssertEqual(model.messages.map(\.id), ["prompt", "draft", "confirmation"])
+        XCTAssertFalse(model.isStreaming)
+        XCTAssertFalse(model.needsMessageStatusCheck)
+
+        model.messages += [UIMessage(id: "follow-up", role: .user), UIMessage(id: "answer", role: .assistant)]
+        XCTAssertTrue(model.canRegenerate)
+        model.regenerate(assistantMessageId: confirmation.id)
+        XCTAssertEqual(model.messages.last?.id, "answer")
+        XCTAssertFalse(model.isStreaming)
+        XCTAssertEqual(fixture.postCount, 0)
+    }
+
     func testServerStreamFailureRemainsVisibleAfterHealthySnapshot() async {
         fixture.serverFailure = true
         let model = chat()

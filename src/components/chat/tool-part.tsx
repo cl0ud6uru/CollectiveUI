@@ -2,7 +2,7 @@
 
 import { isDelegationTool } from "@/lib/delegation/policy";
 import { workspaceArtifact } from "@/lib/chat/workspace-artifacts";
-import { appInstanceId, withoutAppReference } from '@/lib/mcp/apps-contract';
+import { appInstanceIds, withoutAppReference } from '@/lib/mcp/apps-contract';
 import dynamic from 'next/dynamic';
 const McpAppHost = dynamic(() => import('./mcp-app-host').then(m => m.McpAppHost), { ssr: false });
 
@@ -160,12 +160,13 @@ export function DelegationCard({ output }: { output: DelegateOutput }) {
   const meta = compactActivity
     ? `${activityLabel}${countSuffix}`
     : [activityLabel, output.label].filter(Boolean).join(" · ");
+  const taskHref = output.conversationId && output.taskId ? `/c/${encodeURIComponent(output.conversationId)}` : null;
   const waitingMessage = unavailable ? "Live access to this assignment is unavailable. Open task to view its saved history."
     : status === "queued" ? "Waiting to start. This reply will continue when the task returns."
       : working ? activity?.phase === "delegates" ? "Waiting for delegated tasks to return."
         : current?.status === "waiting" || activity?.phase === "approval" ? "Waiting for approval before the next tool can run."
           : "The agent is working. Tool steps will appear here as they start."
-        : status === "done" ? "Task completed. Open task to read the reply." : "No tool steps were recorded for this task.";
+        : status === "done" ? (taskHref ? "Task completed. Open task to read the reply." : "Task completed.") : "No tool steps were recorded for this task.";
   const recent = steps.slice(-3);
   return (
     <div data-delegation-card={status} className="mt-2 flex flex-col gap-3 rounded-[14px] border border-border bg-surface/50 p-4">
@@ -201,13 +202,13 @@ export function DelegationCard({ output }: { output: DelegateOutput }) {
           </span>
           {expanded ? <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-muted" /> : <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-muted" />}
         </button>
-        {output.conversationId && output.taskId && (
-          <Link href={`/c/${encodeURIComponent(output.conversationId)}`} className="col-start-2 row-start-2 w-fit rounded-lg border border-border px-3 py-2 text-[13px] leading-none text-fg hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent sm:col-start-3 sm:row-start-1">
+        {taskHref && (
+          <Link href={taskHref} className="col-start-2 row-start-2 w-fit rounded-lg border border-border px-3 py-2 text-[13px] leading-none text-fg hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent sm:col-start-3 sm:row-start-1">
             Open task
           </Link>
         )}
       </div>
-      {(output.error || status === "error") && <div className="text-danger">{output.error ?? "The delegated task failed. Open task for details."}</div>}
+      {(output.error || status === "error") && <div className="text-danger">{output.error ?? (taskHref ? "The delegated task failed. Open task for details." : "The delegated task failed.")}</div>}
       <div id={detailsId} hidden={!expanded} className="space-y-3 border-t border-border pt-3">
         {expanded && <>
           {recent.length > 0 && <div className="space-y-2 text-xs text-muted" aria-label="Recent tool steps">
@@ -222,11 +223,13 @@ export function DelegationCard({ output }: { output: DelegateOutput }) {
                 <span className="shrink-0 text-subtle">{s.status === "preparing" ? "Preparing" : running ? "Running" : s.status === "waiting" ? "Waiting" : s.status === "denied" ? "Denied" : failed ? "Failed" : "Done"}</span>
               </div>;
             })}
-            {steps.length > 3 && <p className="text-subtle">Showing 3 recent steps. Open task for the full history.</p>}
+            {steps.length > 3 && <p className="text-subtle">Showing 3 recent steps.{taskHref && " Open task for the full history."}</p>}
           </div>}
-          {(!steps.length || status === "queued" || current?.status === "waiting" || activity?.phase || unavailable) && <p className="text-xs text-muted">{waitingMessage}</p>}
-          {status === "done" && output.answer ? <Markdown text={output.answer} className="markdown-bubble text-fg" />
-            : status === "done" && steps.length > 0 && <p className="text-xs text-muted">{waitingMessage}</p>}
+          {status === "done" && output.answer ? (
+            taskHref ? <p className="text-xs text-muted">Result delivered to the coordinating bot. Open task to inspect the specialist’s saved response.</p>
+              : <Markdown text={output.answer} className="markdown-bubble text-fg" />
+          ) : (!steps.length || status === "done" || status === "queued" || current?.status === "waiting" || activity?.phase || unavailable) &&
+            <p className="text-xs text-muted">{waitingMessage}</p>}
         </>}
       </div>
     </div>
@@ -388,7 +391,7 @@ export function ToolPartView({
       {/* A failure's reason stays on the step; the expanded details keep the full text. */}
       {failed && !open && !delegationShowsFailure && <p className="mt-1 line-clamp-4 whitespace-pre-wrap break-words pl-6 text-xs text-danger">{failureText}</p>}
       {isDelegate && !!output && typeof output === "object" && <DelegationCard output={output as DelegateOutput} />}
-      {!readOnly && appInstanceId(output) && <McpAppHost key={appInstanceId(output)!} id={appInstanceId(output)!} />}
+      {!readOnly && appInstanceIds(output).map(id => <McpAppHost key={id} id={id} />)}
       {artifact && <div className="mt-2 flex flex-wrap gap-2">
         {openWorkspaceFile && !artifact.instanceId && <button onClick={() => openWorkspaceFile(artifact.path)} className="inline-flex max-w-full break-all rounded-lg border border-border px-3 py-2 hover:bg-hover">Open {artifact.path.split("/").at(-1)}</button>}
         <a href={artifact.downloadUrl} download className="inline-flex max-w-full break-all rounded-lg border border-border px-3 py-2 underline">Download {artifact.path.split("/").at(-1)}</a>
@@ -397,7 +400,7 @@ export function ToolPartView({
         <div className="mt-2 space-y-2">
           <div className="text-xs font-medium text-subtle">Input</div>
           <Json value={part.input} />
-          {output !== undefined && (
+          {output !== undefined && !isDelegate && (
             <>
               <div className="text-xs font-medium text-subtle">Result</div>
               <Json value={withoutAppReference(output)} />

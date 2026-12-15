@@ -137,7 +137,8 @@ try {
     }
     await toggle.focus(); await page.keyboard.press('Enter');
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    await expect(page.getByText('Delegated reading:', { exact: true })).toBeVisible();
+    await expect(page.getByText('Delegated reading:', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Result delivered to the coordinating bot. Open task to inspect the specialist’s saved response.', { exact: true })).toBeVisible();
     await page.evaluate(() => window.updateDelegation({ label: 'Updated host' }));
     await expect(page.getByText('replied in 25s · Updated host', { exact: true })).toBeVisible();
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
@@ -154,6 +155,13 @@ try {
     await expect(page.getByText('Delegated reading:', { exact: true })).toHaveCount(0);
     await expect(page.getByText("Queen's answer: the room is 21°C.", { exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // Shared snapshots and their copies omit the owner's private task link.
+    await page.evaluate(() => window.updateDelegation({ taskId: undefined, conversationId: undefined }));
+    await toggle.click();
+    await expect(page.getByText('Delegated reading:', { exact: true })).toBeVisible();
+    await expect(page.getByText(/Open task/)).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Open task', exact: true })).toHaveCount(0);
 
     for (const state of ['queued', 'working', 'error', 'cancelled', 'interrupted']) {
       await page.goto(`${origin}/?state=${state}`);
@@ -229,7 +237,7 @@ try {
     await first.click();
     await expect(first).toHaveAttribute('aria-expanded', 'false');
     await expect(second).toHaveAttribute('aria-expanded', 'true');
-    await expect(page.getByText('Second receiver answer.', { exact: true })).toBeVisible();
+    await expect(page.getByText('Second receiver answer.', { exact: true })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     await page.goto(`${origin}/?motion=auto`);

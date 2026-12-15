@@ -1,5 +1,5 @@
 import { nativeErrorText } from "@/lib/llm/native-errors";
-import type { ToolUIPart, UIMessageChunk } from "ai";
+import type { ToolUIPart, DynamicToolUIPart, UIMessageChunk } from "ai";
 import { and, eq } from "drizzle-orm";
 import { db, type DbOrTx } from "@/db";
 import { agentRuns, delegatedTasks, messages } from "@/db/schema";
@@ -17,8 +17,9 @@ import type { ResumeState } from "@/lib/runs/types";
 import { assertTaskExecution } from "./store";
 import { resolveTaskSource } from "./source";
 
-type Part = ToolUIPart & { approval?: { id: string; approved?: boolean; reason?: string } };
-const workspaceRequest = (part: Part) => /^tool-workspace_(bash|write|edit|read|list|grep)$/.test(part.type) && !!part.approval?.id;
+type Part = (ToolUIPart | DynamicToolUIPart) & { approval?: { id: string; approved?: boolean; reason?: string } };
+// The toolset gates which durable child tools may pause; the SDK verifies their signed decisions.
+const isTaskApproval = (part: Part) => !!part.approval?.id && (part.type === "dynamic-tool" || part.type.startsWith("tool-"));
 
 /** The route can be used in the task transcript or the root human conversation, never another assignment. */
 async function scope(p: Principal, conversationId: string, runId: string, q: DbOrTx) {
@@ -45,7 +46,7 @@ export async function pendingTaskApprovals(p: Principal, conversationId: string)
   const requests = [];
   for (const row of rows) {
     try { await scope(p, conversationId, row.run.id, db); } catch (err) { if (err instanceof HttpError) continue; throw err; }
-    for (const part of row.parts as Part[]) if (workspaceRequest(part) && part.state === "approval-requested")
+    for (const part of row.parts as Part[]) if (isTaskApproval(part) && part.state === "approval-requested")
       requests.push({ runId: row.run.id, taskId: row.task.id, conversationId: row.run.conversationId, messageId: row.run.messageId,
         botName: row.task.receiverName, assignerName: row.task.assignerName, expiresAt: row.task.deadlineAt.toISOString(), part });
   }
@@ -63,7 +64,7 @@ export async function answerTaskApproval(p: Principal, conversationId: string, a
     if (!locked) throw new HttpError(404, "Approval request not found");
     const { run } = await scope(current, conversationId, locked.id, tx);
     const [stored] = await tx.select().from(messages).where(and(eq(messages.id, run.messageId), eq(messages.conversationId, run.conversationId))).for("update");
-    const part = (stored?.parts as Part[] | undefined)?.find(p => workspaceRequest(p) && p.approval?.id === answer.approvalId);
+    const part = (stored?.parts as Part[] | undefined)?.find(p => isTaskApproval(p) && p.approval?.id === answer.approvalId);
     if (!part) throw new HttpError(404, "Approval request not found");
     if (part.state !== "approval-requested") {
       if (part.approval?.approved === answer.approved) return { run, enqueue: false };
@@ -76,7 +77,7 @@ export async function answerTaskApproval(p: Principal, conversationId: string, a
       applyApprovalDecisions(row.parts as Part[], new Map([[answer.approvalId, { approved: answer.approved, reason: answer.reason }]])).parts);
     if (!claimed?.parts) throw new HttpError(409, "Approval request changed");
     const chunk: UIMessageChunk = { type: "tool-approval-response", approvalId: answer.approvalId, approved: answer.approved, ...(answer.reason ? { reason: answer.reason } : {}) };
-    if ((claimed.parts as Part[]).some(p => workspaceRequest(p) && p.state === "approval-requested")) {
+    if ((claimed.parts as Part[]).some(p => isTaskApproval(p) && p.state === "approval-requested")) {
       await appendEventsTx(tx, run.id, run.segment, [{ kind: "chunk", chunk }]);
       return { run, enqueue: false };
     }

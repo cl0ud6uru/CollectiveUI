@@ -236,6 +236,51 @@ test('first-message rejection preserves newer text and an upload already in flig
   ]);
 });
 
+test('an app result creates only an assistant confirmation, with no fabricated user message before or after reload', async ({ page, request }) => {
+  await open(page, '?persistent=1');
+  const detail = { conversationId: 'synthetic-group', instanceId: 'syntheticInstance1', actionId: 'syntheticAction1234' };
+  await page.evaluate(detail => window.dispatchEvent(new CustomEvent('mcp-app-action', { detail })), detail);
+  await expect(page.getByText('Confirmed, your note was posted.', { exact: true })).toBeVisible();
+  const state = await (await request.get('/fixture/state')).json();
+  expect(state.requests).toHaveLength(1);
+  expect(state.requests[0]).toMatchObject({ appAction: { instanceId: detail.instanceId, actionId: detail.actionId }, parentId: 'source-answer' });
+  expect(state.requests[0]).not.toHaveProperty('message');
+  await expect(page.getByText('Research findings: focus on a small pilot before launch.', { exact: true })).toHaveCount(1);
+  await expect(page.getByText('I submitted an interactive app action', { exact: false })).toHaveCount(0);
+  await page.evaluate(detail => window.dispatchEvent(new CustomEvent('mcp-app-action', { detail })), detail);
+  expect((await (await request.get('/fixture/state')).json()).requests).toHaveLength(1);
+  await page.reload();
+  await expect(page.getByText('Confirmed, your note was posted.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Internal app result', { exact: false })).toHaveCount(0);
+  // Only the answer to the user prompt may be regenerated.
+  await expect(page.getByRole('button', { name: 'Regenerate', exact: true })).toHaveCount(1);
+});
+
+test('retrying a lost app confirmation only repeats the same confirmation request', async ({ page }) => {
+  await open(page);
+  const detail = { conversationId: 'synthetic-group', instanceId: 'syntheticInstance1', actionId: 'syntheticAction1234' };
+  const requests: unknown[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/chat', async route => {
+    requests.push(route.request().postDataJSON());
+    if (requests.length > 1) return route.continue();
+    await waiting;
+    await route.abort('connectionreset');
+  });
+  await page.evaluate(detail => window.dispatchEvent(new CustomEvent('mcp-app-action', { detail })), detail);
+  await expect.poll(() => requests.length).toBe(1);
+  await input(page).fill('My next message');
+  await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeDisabled();
+  release();
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(page.getByText('Confirmed, your note was posted.', { exact: true })).toHaveCount(1);
+  const body = { conversationId: detail.conversationId, parentId: 'source-answer',
+    appAction: { instanceId: detail.instanceId, actionId: detail.actionId } };
+  expect(requests).toEqual([body, body]);
+  await expect(input(page)).toHaveValue('My next message');
+});
+
 for (const empty of [false, true]) {
   test(`retry after a disconnected ${empty ? 'first' : 'saved'} send preserves the request and next draft`, async ({ page }) => {
     await open(page, empty ? '?empty' : '');
