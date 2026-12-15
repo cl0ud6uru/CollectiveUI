@@ -9,6 +9,7 @@ import {
   getToolOrDynamicToolName,
   isToolUIPart,
   toUIMessageStream,
+  type InferUIMessageChunk,
   type ModelMessage,
   type UserModelMessage,
 } from "ai";
@@ -169,7 +170,8 @@ export async function runGroupTurn(opts: {
   const usageScope = newUsageScope({ messageId, rootBudgetId: messageId });
   const execution = { holder: runHost().instanceId, deadlineAt: Date.now() + runConfig().runTimeoutMs };
 
-  return createUIMessageStream<PortalUIMessage>({
+  let saved = false;
+  const stream = createUIMessageStream<PortalUIMessage>({
     originalMessages: history,
     generateId: newId,
     onError: (err) => nativeErrorText(err),
@@ -310,45 +312,46 @@ export async function runGroupTurn(opts: {
     onEnd: async ({ responseMessage }) => {
       try {
         await Promise.allSettled(usageScope.pending);
-        await db.transaction(async tx => {
-        if (opts.attempt && !(await releaseGroupReply(opts.attempt, tx))) return;
-        if (!responseMessage.parts.length) return;
-        await receiveGroupResults(tx, principal.user.id, conversation.id, responseMessage);
-        await insertMessage(conversation.id, responseMessage, parentId, {
-          model: "group",
-          inputTokens: responseMessage.metadata?.inputTokens ?? null,
-          outputTokens: responseMessage.metadata?.outputTokens ?? null,
-          // Several bots (possibly on different apps and plans) answer in one group message, so no single app/provider;
-          // who paid for each call is in usage_events. A non-null value marks the row as ledger-era (src/lib/usage.ts).
-          billingSource: "org",
-        }, tx);
-        const selectedLeaf = opts.replaceLeafId === undefined ? parentId : opts.replaceLeafId;
-        await setCurrentLeaf(conversation.id, responseMessage.id, { onlyFrom: [selectedLeaf ?? responseMessage.id] }, tx);
-        await tx.update(conversations).set({ updatedAt: sql`now()` }).where(eq(conversations.id, conversation.id));
-        // Audit tool calls, attributed to the bot that was speaking.
-        let speaker: string | null = null;
-        for (const p of responseMessage.parts) {
-          if (p.type === "data-speaker") speaker = (p.data as SpeakerData).botId;
-          if (!isToolUIPart(p)) continue;
-          let status = toolStatus(p.state, "preliminary" in p && p.preliminary === true);
-          if (!status) continue;
-          if (status === "done" && "output" in p && p.output && typeof p.output === "object" && "status" in p.output && ["error", "cancelled", "interrupted"].includes(String(p.output.status))) status = "error";
-          await tx
-            .insert(toolCalls)
-            .values({
-              id: `call_${sha256Hex(`${responseMessage.id}:${p.toolCallId}`)}`,
-              providerCallId: p.toolCallId,
-              conversationId: conversation.id,
-              messageId: responseMessage.id,
-              userId: principal.user.id,
-              botId: speaker,
-              toolName: getToolOrDynamicToolName(p),
-              input: jsonbSafe(p.input ?? null) as object | null,
-              output: jsonbSafe("output" in p ? p.output : null) as object | null,
-              status,
-            })
-            .onConflictDoNothing();
-        }
+        saved = await db.transaction(async tx => {
+          if (opts.attempt && !(await releaseGroupReply(opts.attempt, tx))) return false;
+          if (!responseMessage.parts.length) return false;
+          await receiveGroupResults(tx, principal.user.id, conversation.id, responseMessage);
+          await insertMessage(conversation.id, responseMessage, parentId, {
+            model: "group",
+            inputTokens: responseMessage.metadata?.inputTokens ?? null,
+            outputTokens: responseMessage.metadata?.outputTokens ?? null,
+            // Several bots (possibly on different apps and plans) answer in one group message, so no single app/provider;
+            // who paid for each call is in usage_events. A non-null value marks the row as ledger-era (src/lib/usage.ts).
+            billingSource: "org",
+          }, tx);
+          const selectedLeaf = opts.replaceLeafId === undefined ? parentId : opts.replaceLeafId;
+          await setCurrentLeaf(conversation.id, responseMessage.id, { onlyFrom: [selectedLeaf ?? responseMessage.id] }, tx);
+          await tx.update(conversations).set({ updatedAt: sql`now()` }).where(eq(conversations.id, conversation.id));
+          // Audit tool calls, attributed to the bot that was speaking.
+          let speaker: string | null = null;
+          for (const p of responseMessage.parts) {
+            if (p.type === "data-speaker") speaker = (p.data as SpeakerData).botId;
+            if (!isToolUIPart(p)) continue;
+            let status = toolStatus(p.state, "preliminary" in p && p.preliminary === true);
+            if (!status) continue;
+            if (status === "done" && "output" in p && p.output && typeof p.output === "object" && "status" in p.output && ["error", "cancelled", "interrupted"].includes(String(p.output.status))) status = "error";
+            await tx
+              .insert(toolCalls)
+              .values({
+                id: `call_${sha256Hex(`${responseMessage.id}:${p.toolCallId}`)}`,
+                providerCallId: p.toolCallId,
+                conversationId: conversation.id,
+                messageId: responseMessage.id,
+                userId: principal.user.id,
+                botId: speaker,
+                toolName: getToolOrDynamicToolName(p),
+                input: jsonbSafe(p.input ?? null) as object | null,
+                output: jsonbSafe("output" in p ? p.output : null) as object | null,
+                status,
+              })
+              .onConflictDoNothing();
+          }
+          return true;
         });
       } catch (err) {
         nativeErrorText(err);
@@ -357,6 +360,26 @@ export async function runGroupTurn(opts: {
       }
     },
   });
+
+  // The SDK needs finish to assemble metadata for onEnd. Its stream closes only
+  // after onEnd resolves, so withhold just that chunk until the transaction commits.
+  type Chunk = InferUIMessageChunk<PortalUIMessage>;
+  let finish: Extract<Chunk, { type: "finish" }> | undefined;
+  return stream.pipeThrough(new TransformStream<Chunk, Chunk>({
+    transform(chunk, controller) {
+      if (chunk.type === "finish") finish = chunk;
+      else controller.enqueue(chunk);
+    },
+    flush(controller) {
+      if (!finish) return;
+      if (saved) {
+        controller.enqueue(finish);
+        return;
+      }
+      if (parentId) controller.enqueue({ type: "data-group-reply-unsaved", transient: true, data: { promptId: parentId } });
+      controller.enqueue({ type: "error", errorText: "Could not save this group reply. Check the chat before retrying. Retrying may repeat tool actions." });
+    },
+  }));
 }
 
 /** One bot's reply failed (the message is already safe to show: actionable or generic). */
