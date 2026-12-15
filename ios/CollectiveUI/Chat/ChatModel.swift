@@ -255,7 +255,10 @@ final class ChatModel {
     }
 
     var canRegenerate: Bool {
-        sessionClient != nil && conversationState.persistenceIssue == nil && !needsMessageStatusCheck && !hasDetachedReply && !isStreaming && !isStopping && !isExecutingCommand && !isLoading && loadError == nil && !isReadOnly && !isUnavailable
+        // An app confirmation follows another assistant reply. Skipping back to the
+        // original prompt could repeat a tool action the user already completed.
+        guard lastAssistantMessageId != nil, messages.dropLast().last?.role == .user else { return false }
+        return sessionClient != nil && conversationState.persistenceIssue == nil && !needsMessageStatusCheck && !hasDetachedReply && !isStreaming && !isStopping && !isExecutingCommand && !isLoading && loadError == nil && !isReadOnly && !isUnavailable
     }
 
     var canRefreshConversation: Bool {
@@ -670,19 +673,17 @@ final class ChatModel {
         send()
     }
 
-    /// Re-generates the reply to the user message preceding `assistantMessageId`.
+    /// Regenerate only the latest reply to its direct user prompt.
     func regenerate(assistantMessageId: String) {
-        guard canRegenerate, let api = sessionClient else { return }
-        guard let index = messages.firstIndex(where: { $0.id == assistantMessageId }) else { return }
-        guard let userIndex = messages[..<index].lastIndex(where: { $0.role == .user }) else { return }
+        guard canRegenerate, assistantMessageId == lastAssistantMessageId,
+              let userMessageId = messages.dropLast().last?.id, let api = sessionClient else { return }
         needsMessageStatusCheck = true
         guard conversationState.flush() else {
             needsMessageStatusCheck = false
             return
         }
-        let userMessageId = messages[userIndex].id
         conversationState.stoppedReplies.removeAll { $0.parentId == userMessageId }
-        messages.removeSubrange((userIndex + 1)...)
+        messages.removeLast()
         inlineError = nil
         autoResumeBudget = 2
         requestScroll(.sent)

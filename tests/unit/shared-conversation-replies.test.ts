@@ -88,6 +88,26 @@ describe("shared conversation reply copies through production actions and routes
     expect(original.metadata).toHaveProperty("replayKey", "private-account-key");
   });
 
+  it("copies public direct and delegated results without widget IDs or private task links", async () => {
+    const source = await sharedChat();
+    const direct = { content: [{ type: "text", text: "Review the draft" }], structuredContent: { title: "Draft" } };
+    const delegated = { status: "done", answer: "The specialist prepared the note." };
+    const parts = [
+      { type: "dynamic-tool", toolName: "draft_ticket", toolCallId: "draft", state: "output-available", input: {},
+        output: { ...direct, _mcpApp: newId() } },
+      { type: "tool-ask_specialist", toolCallId: "ask", state: "output-available", input: {},
+        output: { ...delegated, taskId: newId(), conversationId: newId(), apps: [newId()] } },
+    ];
+    await db.update(schema.messages).set({ parts }).where(eq(schema.messages.id, source.answerId));
+    const copyId = await continueSharedConversation(source.token);
+    const copies = await db.select().from(schema.messages).where(eq(schema.messages.conversationId, copyId));
+    expect(copies.find(row => row.role === "assistant")?.parts).toEqual([
+      { ...parts[0], output: direct }, { ...parts[1], output: delegated },
+    ]);
+    const [original] = await db.select().from(schema.messages).where(eq(schema.messages.id, source.answerId));
+    expect(original.parts).toEqual(parts);
+  });
+
   it("keeps the selected repeated group speaker when private file parts are removed", async () => {
     const source = await sharedChat(true);
     const attachmentId = newId();

@@ -39,6 +39,7 @@ const FilePart = z.object({
 });
 const TextPart = z.object({ type: z.literal("text"), text: z.string().max(200_000) });
 
+// Reject mixed app confirmations before a message could create a chat or enter the group handler.
 const Body = z.object({
   conversationId: z.string().regex(CLIENT_ID_RE),
   appId: z.string().optional(),
@@ -57,7 +58,10 @@ const Body = z.object({
       parts: z.array(z.any()).max(50),
     })
     .optional(),
-});
+}).refine(body => !body.appAction || (
+  !!body.parentId && CLIENT_ID_RE.test(body.parentId) && !body.message && !body.regenerate &&
+  !body.recoverGroupReply && !body.replyTo && !body.literalSlash
+));
 type Body = z.infer<typeof Body>;
 
 /** The new user message from the request (text and uploaded files only). */
@@ -186,6 +190,7 @@ export async function POST(req: Request) {
 
     savedConversationId = conv.id;
     if (conv.source === "delegation") throw new HttpError(409, "Delegated tasks are read-only. Start a separate chat to follow up.");
+    if (body.appAction && conv.isGroup) throw new HttpError(400, "App confirmations require a direct chat.");
     if (conv.isGroup) return await groupTurn(req, p, conv, body);
 
     // Direct chats are durable runs: the worker executes the turn; this response tails its event log. The run
@@ -195,10 +200,9 @@ export async function POST(req: Request) {
     let run: AgentRun;
     let continuation = false;
     if (body.appAction) {
-      if (body.message || body.regenerate || !body.parentId) throw new HttpError(400, 'An app confirmation cannot include a user message.');
-      await appActionModelMessage(p, conv.id, body.appAction);
-      const parent = rows.find(row => row.id === body!.parentId);
+      const parent = rows.find(row => row.id === input.parentId);
       if (!parent || parent.role !== 'assistant') throw new HttpError(400, 'The app confirmation needs its originating reply.');
+      await appActionModelMessage(p, conv.id, body.appAction);
       run = await startRun({ principal: p, conversation: conv, bot, app, parentId: parent.id, appAction: body.appAction });
     } else if (body.message?.role === "user") {
       if (rows.some((r) => r.id === input.message!.id)) throw new HttpError(409, "Duplicate message id");

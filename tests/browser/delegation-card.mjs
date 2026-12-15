@@ -156,6 +156,13 @@ try {
     await expect(page.getByText("Queen's answer: the room is 21°C.", { exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
+    // Shared snapshots and their copies omit the owner's private task link.
+    await page.evaluate(() => window.updateDelegation({ taskId: undefined, conversationId: undefined }));
+    await toggle.click();
+    await expect(page.getByText('Delegated reading:', { exact: true })).toBeVisible();
+    await expect(page.getByText(/Open task/)).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Open task', exact: true })).toHaveCount(0);
+
     for (const state of ['queued', 'working', 'error', 'cancelled', 'interrupted']) {
       await page.goto(`${origin}/?state=${state}`);
       await expect(page.getByRole('button', { name: 'Expand Gemma 4 response', exact: true })).toHaveAttribute('aria-expanded', 'false');

@@ -259,8 +259,8 @@ export async function buildToolset(ctx: AgentCtx): Promise<Toolset> {
       const selected = receiverTools.find(t => t.toolKey === `mcp:${server.id}`)?.config?.tools;
       return server.toolsSnapshot?.some(def => appResource(def) && (!selected || selected.includes(def.name)));
     });
-    const durableWorkspace = !!ctx.awaitTask && !ctx.inGroup && (receiverTools.some(t => t.toolKey === "workspace") || hasApp);
-    entries.push(delegateEntry(ctx, choice.bot, choice.mode, durableWorkspace));
+    const requiresDurableTask = !!ctx.awaitTask && !ctx.inGroup && (receiverTools.some(t => t.toolKey === "workspace") || hasApp);
+    entries.push(delegateEntry(ctx, choice.bot, choice.mode, requiresDurableTask));
     if (ctx.awaitTask && ctx.usage?.runId && !ctx.inGroup)
       entries.push(continueDelegateEntry(ctx, choice.bot, choice.mode));
   }
@@ -309,7 +309,7 @@ export async function buildToolset(ctx: AgentCtx): Promise<Toolset> {
       mcp: entry.mcp,
       grantable: entry.grantable,
     });
-    // Only a durable native workspace child can pause for its owning human. Inline/group/other tools keep denying.
+    // Only durable workspace and MCP App tasks may pause for their owner’s approval.
     if (decision === "user-approval" && (ctx.inGroup || (ctx.depth > 0 && !((ctx.relayWorkspaceApproval && entry.key === "workspace") || (ctx.relayMcpAppApproval && !!entry.mcp?.app))))) {
       return {
         type: "denied",
@@ -349,18 +349,18 @@ async function identitySubject(ctx: AgentCtx, servers: McpServer[]): Promise<Ide
   return { kind: "user", id: u.id, upn: u.upn, email: u.email, name: u.name, groups: names };
 }
 
-function delegateEntry(ctx: AgentCtx, delegate: Bot, authorizationMode: DelegationMode, durableWorkspace = false): ToolEntry {
+function delegateEntry(ctx: AgentCtx, delegate: Bot, authorizationMode: DelegationMode, requiresDurableTask = false): ToolEntry {
   const name = `ask_${slugify(delegate.name).replace(/-/g, "_") || delegate.id}`.slice(0, 50) + `_${delegate.id.slice(-10)}`;
   return {
     name,
     key: `delegate:${delegate.id}`,
     tool: tool({
-      description: `Start a NEW task with the specialist bot "${delegate.name}". Its job: ${delegate.description ?? "n/a"}. Give it a complete, self-contained task description. For a related follow-up, use this specialist's continue_* tool with the taskId from its earlier result when offered. New or unrelated work must use this ask_* tool. ${durableWorkspace ? "This specialist runs durably so its interactive actions can pause for the human owner's approval. Both mode values schedule independent work and return a queued receipt; this reply resumes after the result arrives. Never approve on behalf of the human or repeat an accepted assignment." : ctx.awaitTask ? "Choose sync to ask and wait in this turn, or async to schedule durable independent work. Async results resume this reply automatically; do not start the same task twice. You may start several different async tasks in one model step." : "This context supports synchronous delegation only."}`,
+      description: `Start a NEW task with the specialist bot "${delegate.name}". Its job: ${delegate.description ?? "n/a"}. Give it a complete, self-contained task description. For a related follow-up, use this specialist's continue_* tool with the taskId from its earlier result when offered. New or unrelated work must use this ask_* tool. ${requiresDurableTask ? "This specialist runs durably so its interactive actions can pause for the human owner's approval. Both mode values schedule independent work and return a queued receipt; this reply resumes after the result arrives. Never approve on behalf of the human or repeat an accepted assignment." : ctx.awaitTask ? "Choose sync to ask and wait in this turn, or async to schedule durable independent work. Async results resume this reply automatically; do not start the same task twice. You may start several different async tasks in one model step." : "This context supports synchronous delegation only."}`,
       inputSchema: z.object({ task: z.string().min(1).max(200_000).describe("Self-contained task for the specialist"), mode: z.enum(ctx.awaitTask ? ["sync", "async"] : ["sync"]).default("sync") }),
       toModelOutput: ({ output }) => ({ type: "json", value: withoutAppReference(output) as never }),
       async *execute({ task, mode }, { abortSignal, toolCallId }) {
         try {
-          if (mode === "async" || durableWorkspace) {
+          if (mode === "async" || requiresDurableTask) {
             abortSignal?.throwIfAborted();
             const { startAsyncDelegation } = await import("@/lib/delegation/async");
             yield await startAsyncDelegation(ctx, delegate.id, task, `${ctx.toolCallPrefix ?? ""}${toolCallId}`, authorizationMode);

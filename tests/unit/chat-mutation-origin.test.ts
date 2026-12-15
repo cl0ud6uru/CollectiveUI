@@ -4,7 +4,7 @@ import { HttpError } from "@/lib/http-error";
 const f = vi.hoisted(() => ({
   principal: vi.fn(), execute: vi.fn(), start: vi.fn(), continue: vi.fn(), stop: vi.fn(), stopFor: vi.fn(),
   select: vi.fn(), insert: vi.fn(), update: vi.fn(), transaction: vi.fn(), put: vi.fn(), extract: vi.fn(),
-  target: vi.fn(), rows: vi.fn(), tail: vi.fn(), lock: vi.fn(), active: vi.fn(), revalidate: vi.fn(),
+  target: vi.fn(), rows: vi.fn(), tail: vi.fn(), lock: vi.fn(), active: vi.fn(), revalidate: vi.fn(), appResult: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/session", () => ({ requirePrincipal: f.principal, errorResponse: (error: unknown) =>
@@ -18,6 +18,7 @@ vi.mock("@/lib/runs/tail", () => ({ tailRun: f.tail }));
 vi.mock("@/lib/runs/sse", () => ({ sseResponse: () => Response.json({ accepted: true }) }));
 vi.mock("@/lib/runs/lock", () => ({ lockUserRuns: f.lock }));
 vi.mock("@/lib/agent/target", () => ({ resolveTurnTarget: f.target }));
+vi.mock("@/lib/mcp/apps", () => ({ appActionModelMessage: f.appResult }));
 vi.mock("@/lib/agent/group", () => ({ loadGroupMembers: vi.fn(), runGroupTurn: vi.fn() }));
 vi.mock("@/lib/agent/native-search", () => ({ nativeSearchSelection: vi.fn() }));
 vi.mock("@/lib/docker-hermes/policy", () => ({ isDockerHermes: () => false }));
@@ -121,6 +122,47 @@ it("rejects the two-step sibling-origin yolo/prompt attack without changing cont
   }
   expect(responses.map(response => response.status)).toEqual([403, 403]);
   untouched();
+});
+
+describe("app confirmation requests", () => {
+  const appAction = { instanceId: "fixtureInstance12", actionId: "fixtureAction1234" };
+  const parentId = "originalDraft123";
+  function submit(extra: Record<string, unknown>) {
+    return chat(new Request(portal + "/api/chat", { method: "POST",
+      headers: { origin: portal, "content-type": "application/json" },
+      body: JSON.stringify({ conversationId, parentId, appAction, ...extra }),
+    }));
+  }
+  it.each([
+    { message: { id: "messageOrigin123", role: "user", parts: [{ type: "text", text: "New request" }] } },
+    { message: { id: parentId, role: "assistant", parts: [] } },
+    { regenerate: true }, { recoverGroupReply: true }, { replyTo: { messageId: parentId } },
+    { parentId: null }, { appAction: { ...appAction, result: "Client-supplied result" } },
+  ])("rejects a mixed or incomplete payload before looking up or creating a conversation, %j", async extra => {
+    expect((await submit(extra)).status).toBe(400);
+    untouched();
+    expect(f.appResult).not.toHaveBeenCalled();
+  });
+  it("rejects group targets before starting a group turn", async () => {
+    const { loadGroupMembers } = await import("@/lib/agent/group");
+    f.select.mockReturnValueOnce({ from: () => ({ where: async () => [{ ...conv, isGroup: true }] }) });
+    expect((await submit({})).status).toBe(400);
+    expect(loadGroupMembers).not.toHaveBeenCalled();
+    expect(f.start).not.toHaveBeenCalled();
+  });
+  it("only admits a verified action under a saved assistant reply", async () => {
+    f.rows.mockResolvedValueOnce([{ id: parentId, role: "user" }]);
+    expect((await submit({})).status).toBe(400);
+    expect(f.start).not.toHaveBeenCalled();
+    f.rows.mockResolvedValue([{ id: parentId, role: "assistant" }]);
+    f.appResult.mockRejectedValueOnce(new HttpError(403, "Another chat"));
+    expect((await submit({})).status).toBe(403);
+    expect(f.start).not.toHaveBeenCalled();
+    expect((await submit({})).status).toBe(200);
+    expect(f.appResult).toHaveBeenCalledWith(principal, conversationId, appAction);
+    expect(f.start).toHaveBeenCalledWith(expect.objectContaining({ parentId, appAction }));
+    expect(f.start.mock.calls[0][0]).not.toHaveProperty("userMessage");
+  });
 });
 
 it("returns the saved approval state when an authorized continuation was refused", async () => {
