@@ -80,7 +80,7 @@ export function NativeSearchControl({ target, conversationId, started, busy, onC
         {state?.error && <p role="alert" className="text-danger">{state.error} <button type="button" className="underline" onClick={() => window.location.reload()}>Reload before sending</button>.</p>}
         {target.kind === "group" && <p className="text-xs text-muted">Auto uses each eligible bot&apos;s enabled search tool. Off applies to every speaker; the call limit is shared.</p>}
         {!state?.reason && <p className="text-xs text-muted">{SEARCH_COST_NOTICE}{state?.maxCalls ? ` Limit: ${state.maxCalls} calls per reply.` : ""}</p>}
-        <p className="text-xs text-muted">External web search uses your administrator&apos;s SearXNG, Brave or Bing provider. Its bot setting is separate; there is no automatic fallback.</p>
+        <p className="text-xs text-muted">External web search uses your administrator&apos;s SearXNG or Brave provider. Its bot setting is separate; there is no automatic fallback.</p>
       </div>
     </DialogContent>
   </Dialog>;

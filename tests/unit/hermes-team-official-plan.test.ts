@@ -14,7 +14,8 @@ import { candidateWireMetadata } from '@/lib/hermes-team/candidate-wire-metadata
 import { issueTeamCandidateContext,loadCandidateContext } from '@/lib/hermes-team/candidate-context';
 import { readCandidateResponse } from '@/lib/hermes-team/candidate-model';
 import { candidateModelHttp } from '@/lib/hermes-team/candidate-http';
-import { storeVerifiedOfficialPlanGrant,validateOfficialPlanRequest,officialPlanNativeResponse,openOfficialPlanSecret,OFFICIAL_PLAN_ADAPTER,OFFICIAL_PLAN_ORIGIN } from '@/lib/hermes-team/official-plan';
+import { storeVerifiedOfficialPlanGrant,validateOfficialPlanRequest,officialPlanNativeResponse,openOfficialPlanSecret,rewrapOfficialPlanSecrets,OFFICIAL_PLAN_ADAPTER,OFFICIAL_PLAN_ORIGIN } from '@/lib/hermes-team/official-plan';
+import { captureTeamNativeLearning } from '@/lib/hermes-team/candidate-learning';
 import { teamNativeAvailability,setTeamConversationModelChoice,teamConversationModelView } from '@/lib/hermes-team/candidate-availability';
 import { TEAM_MODEL_PURPOSES,VERIFIED_TEAM_MODEL_ROUTES,type VerifiedTeamModelRoute } from '@/lib/hermes-team/model-policy';
 import { HERMES_COMMIT } from '@/local-hermes/config';
@@ -62,6 +63,29 @@ async function workTransfer(p:Principal,workspaceId:string|null='business-work',
 }
 
 describe('Distinct official personal Responses candidate',()=>{
+ it('keeps an admitted turn and its learning handoff bound during storage key rotation', async ({ onTestFinished }) => {
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  await run();
+  const grant = await issueTeamCandidateContext(alice, 'run', 'default', routes);
+  vi.stubEnv('ENCRYPTION_KEYS', 'new:synthetic-new-worker-key');
+  vi.stubEnv('ENCRYPTION_PRIMARY_KID', 'new');
+  expect(await rewrapOfficialPlanSecrets()).toMatchObject({ changed: 1, deferred: { official_plan_connections: 1 } });
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(stream());
+  const response = await candidateModelHttp(request(grant.modelTokens.utility, payload()),
+   { contextId: grant.contextId, purpose: 'utility', operation: ['responses'] }, { routes, fetch });
+  expect(response.status).toBe(200);
+  expect(fetch).toHaveBeenCalledOnce();
+  const review = { reviewId: crypto.randomUUID(), snapshot: { version: 1, messagesSnapshot: [{ role: 'user', content: 'Fixture' }],
+   reviewMemory: true, reviewSkills: false, focus: null, explicit: false, memoryEnabled: true, userProfileEnabled: true } };
+  const handoff = await captureTeamNativeLearning(request(grant.learningToken!, review), grant.contextId, review, routes);
+  await db.update(schema.hermesTeamCandidateContexts).set({ revokedAt: new Date() }).where(eq(schema.hermesTeamCandidateContexts.id, grant.contextId));
+  expect(await rewrapOfficialPlanSecrets()).toMatchObject({ changed: 0, deferred: { official_plan_connections: 1 } });
+  await db.update(schema.hermesTeamLearningHandoffs).set({ state: 'complete' }).where(eq(schema.hermesTeamLearningHandoffs.id, handoff.receiptId));
+  expect(await rewrapOfficialPlanSecrets()).toMatchObject({ changed: 1, deferred: { official_plan_connections: 0 } });
+  vi.stubEnv('ENCRYPTION_KEY', '');
+  const [account] = await db.select().from(schema.officialPlanConnections).where(eq(schema.officialPlanConnections.userId, 'alice'));
+  expect(openOfficialPlanSecret(account).access).toBe('synthetic-alice-official-initial');
+ });
  it('admits the caller’s exact chosen registration without asserting a literal workspace ID or Business entitlement',async()=>{
   await configureTeam(admin,'team',{enabled:true,expectedVersion:1,maintainerIds:['admin'],modelPolicy:{mode:'personal_required',personalRouteId:route.id}});
   await workTransfer(alice,null);await run();const grant=await issueTeamCandidateContext(alice,'run','default',routes),fetch=vi.fn<typeof globalThis.fetch>().mockResolvedValue(stream());

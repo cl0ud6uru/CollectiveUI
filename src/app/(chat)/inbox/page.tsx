@@ -1,18 +1,16 @@
 import Link from "next/link";
-import { desc, eq } from "drizzle-orm";
 import { AlertTriangle, Bot, ShieldQuestion } from "lucide-react";
 import { InboxActions, MarkAllRead } from "@/components/bots/inbox-actions";
 import { PageFrame } from "@/components/page-frame";
-import { db } from "@/db";
-import { inboxItems } from "@/db/schema";
+import { loadInboxPage } from "@/lib/inbox";
 import { requirePagePrincipal } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
 export default async function InboxPage() {
   const p = await requirePagePrincipal();
-  const items = await db.select().from(inboxItems).where(eq(inboxItems.userId, p.user.id)).orderBy(desc(inboxItems.createdAt)).limit(100);
+  const { items, unreadCount } = await loadInboxPage(p.user.id);
   return (
-    <PageFrame title="Inbox" description={<>Results from your bots&apos; tasks and routines, and actions waiting for your approval.</>} actions={items.some((i) => !i.readAt) && <MarkAllRead />}>
+    <PageFrame title="Inbox" description={<>Results from your bots&apos; tasks and routines, and actions waiting for your approval.</>} actions={unreadCount > 0 && <MarkAllRead />}>
       <div className="space-y-2">
         {items.map((i) => {
           const failed = i.kind === "routine_error" || i.kind === "task_error";

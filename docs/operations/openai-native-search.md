@@ -12,7 +12,7 @@ Hosted execution happens on OpenAI's servers. CollectiveUI cannot intercept it w
 
 Admins may set OpenAI's separate hosted domain filter (up to 100 domain names, including their subdomains). This is not local DNS, network, or URL enforcement. Changes to the hosted policy or model connection stop subsequent dispatches until a new request is started. Already dispatched remote work cannot be recalled by a later policy edit.
 
-The bot editor labels SearXNG, Brave and Bing as **Web search (external)**, separately from **OpenAI native search**. Page fetch and MCP selections retain their existing behavior. Selecting native search never silently substitutes another tool. A bot may explicitly enable more than one search tool; the chat's native Off setting affects only OpenAI hosted search.
+The bot editor labels SearXNG and Brave as **Web search (external)**, separately from **OpenAI native search**. Page fetch and MCP selections retain their existing behavior. Selecting native search never silently substitutes another tool. A bot may explicitly enable more than one search tool; the chat's native Off setting affects only OpenAI hosted search.
 
 ## Calls, cost and persistence
 
@@ -46,3 +46,5 @@ Checked 2026-10-04; additional model tool support checked 2026-10-05:
 - [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create): hosted tool configuration and `max_tool_calls`. The installed OpenAI SDK maps `maxToolCalls` to this field.
 - [OpenAI API pricing](https://developers.openai.com/api/docs/pricing): $10/1,000 search calls, search-content token billing and the mini-model fixed block.
 - Official model Tools tables list web search support for [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna), [GPT-5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna), [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol), [GPT-6 Sol](https://developers.openai.com/api/docs/models/gpt-6-sol), [GPT-5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol), and [GPT-5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra).
+
+Microsoft retired Bing Web Search v7. If an existing installation used Bing, choose SearXNG or Brave in **Admin → Bots & tools → Web search**. Brave requires its own API key.

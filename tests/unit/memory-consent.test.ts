@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import type { Principal } from "@/lib/auth/groups";
@@ -7,6 +7,8 @@ import type { Tx } from "@/db";
 
 const fixture = vi.hoisted(() => ({ client: null as PGlite | null, query: null as Tx | null, generate: vi.fn(), embed: vi.fn(async () => null) }));
 vi.mock("server-only", () => ({}));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("@/lib/session", () => ({ requirePrincipal: () => loadPrincipal("other") }));
 vi.mock("@/db", async () => {
   const { PGlite } = await import("@electric-sql/pglite");
   const { drizzle } = await import("drizzle-orm/pglite");
@@ -32,6 +34,7 @@ import { changeLearning, learnedSkillsForBot, learningViews } from "@/lib/agent/
 import { buildToolset } from "@/lib/agent/toolset";
 import type { AgentCtx } from "@/lib/agent/types";
 import { getSetting } from "@/lib/settings";
+import { continueSharedConversation } from "@/app/(chat)/actions";
 
 let owner: Principal;
 const fact = "Uses synthetic footer marker COPPER-MOON-78 for reports.";
@@ -216,6 +219,118 @@ describe("memory consent with migrated synthetic persistence", () => {
     expect(await selectMemories({ userId: "owner", botId: "bot", conversationId: "new-chat" })).toMatchObject([{ content: fact }]);
     expect(await selectMemories({ userId: "other", botId: "bot" })).toEqual([]);
     expect(await selectMemories({ userId: "owner", botId: "other-bot" })).toEqual([]);
+  });
+
+  it("retains ordinary first turns admitted just after conversation creation in the same millisecond", async () => {
+    await allowAutomaticExtraction();
+    await db.update(schema.conversations).set({ createdAt: sql`'2025-01-01 12:00:00.123001+00'::timestamptz` });
+    await db.update(schema.messages).set({ createdAt: sql`'2025-01-01 12:00:00.123002+00'::timestamptz` });
+    expect(await extractMemoriesFromConversation("chat")).toBe(1);
+    expect(fixture.generate).toHaveBeenCalledWith(expect.objectContaining({ prompt: expect.stringContaining("Synthetic reply.") }));
+  });
+
+  it.each([false, true])("only learns the recipient's new turns after continuing a shared conversation (legacy: %s)", async legacy => {
+    await allowAutomaticExtraction();
+    let cutoff = "reply";
+    for (let i = 0; i < 12; i++) {
+      await db.insert(schema.messages).values([
+        { id: `old-user-${i}`, conversationId: "chat", parentId: cutoff, role: "user", parts: [{ type: "text", text: "Another archived question." }] },
+        { id: `old-reply-${i}`, conversationId: "chat", parentId: `old-user-${i}`, role: "assistant", parts: [{ type: "text", text: "Archived answer." }] },
+      ]);
+      cutoff = `old-reply-${i}`;
+    }
+    await db.insert(schema.sharedLinks).values({ id: "share-token", conversationId: "chat", cutoffMessageId: cutoff, createdBy: "owner" });
+    const copyId = await continueSharedConversation("share-token");
+    const [copy] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, copyId));
+    expect(await extractMemoriesFromConversation(copyId)).toBe(0);
+    expect(fixture.generate).not.toHaveBeenCalled();
+
+    // Even a subsequent same-owner copy must keep the inherited provenance.
+    await db.insert(schema.sharedLinks).values({ id: "reshare-token", conversationId: copyId, cutoffMessageId: copy.currentLeafId!, createdBy: "other" });
+    const nextId = await continueSharedConversation("reshare-token");
+    const [next] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, nextId));
+    // Historical copies stored no provenance; all copied rows defaulted to their transaction's now().
+    if (legacy) await db.update(schema.messages).set({ metadata: null }).where(eq(schema.messages.conversationId, nextId));
+    const followup = "I prefer weekly summaries.";
+    const later = sql`(select created_at + interval '1 microsecond' from conversations where id = ${nextId})`;
+    await db.insert(schema.messages).values([
+      { id: "my-prompt", conversationId: nextId, parentId: next.currentLeafId, role: "user", parts: [{ type: "text", text: followup }], createdAt: later },
+      { id: "my-reply", conversationId: nextId, parentId: "my-prompt", role: "assistant", parts: [{ type: "text", text: `The original user said: ${fact}` }], createdAt: later },
+    ]);
+    await db.update(schema.conversations).set({ currentLeafId: "my-reply" }).where(eq(schema.conversations.id, nextId));
+    fixture.generate.mockImplementation(async ({ prompt }) => {
+      expect(prompt).toContain(followup);
+      expect(prompt).not.toContain(fact);
+      expect(prompt).not.toContain("Synthetic reply.");
+      expect(prompt).not.toContain("archived question");
+      return { output: { memories: [{ content: followup, shared: true }], lessons: [] } };
+    });
+    expect(await extractMemoriesFromConversation(nextId)).toBe(1);
+    expect(await selectMemories({ userId: "other", botId: "bot" })).toMatchObject([{ content: followup }]);
+
+    await db.insert(schema.agentRuns).values({ id: "my-run", userId: "other", conversationId: nextId, botId: "bot", appId: "model", messageId: "my-reply", parentMessageId: "my-prompt", status: "succeeded" });
+    await db.insert(schema.botLearningReviews).values({ runId: "my-run" });
+    await reviewNativeRun("my-run");
+    expect(fixture.generate).toHaveBeenCalledTimes(2);
+  });
+
+  it("processes a user turn that arrives while the previous transcript is being extracted", async () => {
+    await allowAutomaticExtraction();
+    const followup = "Prefers weekly summaries.";
+    fixture.generate.mockImplementationOnce(async ({ prompt }) => {
+      expect(prompt).not.toContain(followup);
+      await fixture.query!.insert(schema.messages).values({
+        id: "followup", conversationId: "chat", parentId: "reply", role: "user",
+        parts: [{ type: "text", text: followup }], createdAt: new Date(Date.now() - 1000),
+      });
+      await fixture.query!.update(schema.conversations).set({ currentLeafId: "followup" }).where(eq(schema.conversations.id, "chat"));
+      return { output: { memories: [] } };
+    }).mockImplementationOnce(async ({ prompt }) => {
+      expect(prompt).toContain(followup);
+      return { output: { memories: [{ content: followup, shared: false }] } };
+    });
+
+    expect(await extractMemoriesFromConversation("chat")).toBe(0);
+    const retries = await Promise.all([extractMemoriesFromConversation("chat"), extractMemoriesFromConversation("chat")]);
+    expect(retries.sort()).toEqual([0, 1]);
+    expect(fixture.generate).toHaveBeenCalledTimes(2);
+    expect(await db.select().from(schema.memories)).toMatchObject([{ content: followup }]);
+  });
+
+  it.each([false, true])("catches up all 25 unseen turns in bounded windows after a retry (identical timestamps: %s)", async tied => {
+    await allowAutomaticExtraction();
+    const start = Date.now() - 100_000;
+    const timestamp = (i: number) => new Date(start + (tied ? 0 : i * 1000));
+    const previous = new Date(start - 1);
+    for (let i = 0; i < 25; i++) {
+      const text = `[memory-turn-${i}]`;
+      await db.insert(schema.messages).values([
+        { id: `user-${i}`, conversationId: "chat", parentId: i ? `assistant-${i - 1}` : "reply",
+          role: "user", createdAt: timestamp(i), parts: [{ type: "text", text }] },
+        { id: `assistant-${i}`, conversationId: "chat", parentId: `user-${i}`, role: "assistant",
+          createdAt: timestamp(i), parts: [{ type: "text", text: "Acknowledged." }] },
+      ]);
+    }
+    await db.update(schema.conversations).set({ currentLeafId: "assistant-24", memoryProcessedAt: previous });
+    let calls = 0;
+    const batches: string[][] = [];
+    fixture.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
+      if (++calls === 2) throw new Error("Transient model failure");
+      expect(prompt.split("\n\n").length).toBeLessThanOrEqual(20);
+      const turns = [...prompt.matchAll(/\[memory-turn-\d+\]/g)].map(match => match[0]);
+      batches.push(turns);
+      return { output: { memories: [{ content: turns[turns.length - 1], shared: false }] } };
+    });
+
+    await expect(extractMemoriesFromConversation("chat")).rejects.toThrow("Transient model failure");
+    const [interrupted] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, "chat"));
+    expect(interrupted.memoryProcessedAt).toEqual(tied ? previous : timestamp(9));
+    expect(await db.select().from(schema.memories)).toHaveLength(tied ? 0 : 1);
+    await extractMemoriesFromConversation("chat");
+    for (let i = 0; i < 25; i++) expect(batches.flat()).toContain(`[memory-turn-${i}]`);
+    expect(await db.select().from(schema.memories)).toHaveLength(3);
+    expect(await extractMemoriesFromConversation("chat")).toBe(0);
+    expect(calls).toBe(tied ? 5 : 4);
   });
 
   it("keeps foreground Ask me first and an explicitly approved remember call working", async () => {

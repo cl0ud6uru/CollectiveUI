@@ -89,6 +89,21 @@ describe("Hermes event mapping (recorded runs)", () => {
     expect(parts.findIndex((p) => p.type === "text-start")).toBeGreaterThan(parts.indexOf(result));
   });
 
+  it("recovers the recorded tool reply once when the stream breaks during its answer", () => {
+    const events = recorded("tool");
+    const firstDelta = events.findIndex(event => event.event === "message.delta");
+    const finished = events.findIndex(event => event.event === "run.completed");
+    expect(firstDelta).toBeGreaterThanOrEqual(0);
+    expect(finished).toBeGreaterThan(firstDelta);
+    for (let received = firstDelta + 1; received <= finished; received++) {
+      const mapper = HermesMapper.fresh("recorded-tool");
+      const parts = events.slice(0, received).flatMap(event => mapper.onEvent(event).parts);
+      parts.push(...mapper.onEvent(events[finished], true).parts);
+      const text = parts.flatMap(part => part.type === "text-delta" ? [part.delta] : []).join("");
+      expect(text).toBe("\n\n" + events[finished].output);
+    }
+  });
+
   it("approvals: the held call carries the command, Hermes' reason and the time limit, then pauses", () => {
     const events = recorded("approval");
     const upToRequest = events.slice(0, events.findIndex((e) => e.event === "approval.request") + 1);

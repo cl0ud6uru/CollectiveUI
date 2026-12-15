@@ -116,33 +116,60 @@ final class CollectiveUIRegression: XCTestCase {
         wait(for: [ready], timeout: seconds + 3)
     }
 
+    func testCurrentReplyUsesHeaderAndKeepsBackgroundApprovalDiscoverable() {
+        launch(extra: ["--demo-sidebar-collapsed", "--demo-stream-scenario", "await-stop",
+                       "--demo-draft", "Can you summarize the results?"])
+        let sidebar = app.buttons["Open sidebar"]
+        let header = app.otherElements["chat.header"]
+        XCTAssertTrue(header.waitForExistence(timeout: 5))
+        let headerBottom = header.frame.maxY
+        tap(app.buttons["Send"])
+        XCTAssertTrue(app.buttons["Stop"].waitForExistence(timeout: 5))
+        XCTAssertEqual(header.buttons["Bot details"].value as? String, "Research Assistant, Working…")
+        XCTAssertFalse(header.buttons["chat.voice"].isEnabled)
+        XCTAssertEqual(sidebar.value as? String, "IT Helpdesk: Needs your approval")
+        XCTAssertFalse(app.buttons["Research Assistant: Working"].exists)
+        XCTAssertEqual(header.frame.maxY, headerBottom, accuracy: 1)
+        capture("ios-activity-current-reply")
+        tap(app.buttons["Stop"])
+        XCTAssertTrue(app.staticTexts["Reply stopped"].waitForExistence(timeout: 10))
+        XCTAssertEqual(header.frame.maxY, headerBottom, accuracy: 1)
+    }
+
     func testGroupWorkInClosedAndExpandedNavigation() {
-        launch(extra: ["--demo-group-activity"])
-        let researcher = app.buttons["Research Assistant: Working"]
-        XCTAssertTrue(researcher.waitForExistence(timeout: 8))
+        launch(extra: ["--demo-group-activity", "--demo-sidebar-collapsed"])
+        let sidebar = app.buttons["Open sidebar"]
+        let header = app.otherElements["chat.header"]
+        let researcher = expectation(for: NSPredicate(format: "value == 'Research Assistant: Working'"), evaluatedWith: sidebar)
+        wait(for: [researcher], timeout: 8)
+        let headerBottom = header.frame.maxY
         // The fixture advances on status polls while accessibility queries run.
         // Keep transient phases screenshot-only; collect the hierarchy after completion.
         capture("ios-activity-collapsed", includeHierarchy: false)
-        tap(researcher)
+        tap(sidebar)
         XCTAssertTrue(app.staticTexts["Working…"].waitForExistence(timeout: 5))
         capture("ios-activity-expanded", includeHierarchy: false)
         tap(app.buttons["Close sidebar"])
-        let atlas = app.buttons["Atlas: Working"]
-        XCTAssertTrue(atlas.waitForExistence(timeout: 15))
-        XCTAssertFalse(researcher.exists, "Completed group speaker must stop showing working")
+        let atlas = expectation(for: NSPredicate(format: "value == 'Atlas: Working'"), evaluatedWith: sidebar)
+        wait(for: [atlas], timeout: 15)
+        XCTAssertEqual(header.frame.maxY, headerBottom, accuracy: 1)
         capture("ios-activity-handoff", includeHierarchy: false)
-        let completed = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: atlas)
+        let completed = expectation(for: NSPredicate(format: "exists == true AND (value == nil OR value == '')"), evaluatedWith: sidebar)
         wait(for: [completed], timeout: 30)
+        XCTAssertEqual(header.frame.maxY, headerBottom, accuracy: 1)
         capture("ios-activity-completed")
     }
 
     func testGroupWorkAtAccessibilityTextSize() {
-        launch(extra: ["--demo-group-activity", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
-        let researcher = app.buttons["Research Assistant: Working"]
-        XCTAssertTrue(researcher.waitForExistence(timeout: 8))
-        XCTAssertTrue(researcher.isHittable)
+        launch(extra: ["--demo-group-activity", "--demo-sidebar-collapsed", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        let sidebar = app.buttons["Open sidebar"]
+        let researcher = expectation(for: NSPredicate(format: "value == 'Research Assistant: Working'"), evaluatedWith: sidebar)
+        wait(for: [researcher], timeout: 8)
+        XCTAssertFalse(app.buttons["Research Assistant: Working"].exists)
+        XCTAssertTrue(app.buttons["Bot details"].isHittable)
+        XCTAssertTrue(app.buttons["Chat options"].isHittable)
         capture("ios-activity-accessibility-collapsed", includeHierarchy: false)
-        tap(researcher)
+        tap(sidebar)
         XCTAssertTrue(app.buttons["Close sidebar"].waitForExistence(timeout: 5))
         for _ in 0..<5 where !app.staticTexts["Working…"].exists { app.swipeUp() }
         XCTAssertTrue(app.staticTexts["Working…"].waitForExistence(timeout: 5))
@@ -509,16 +536,51 @@ final class CollectiveUIRegression: XCTestCase {
         capture("parity-new-native-model-chat")
     }
 
-    func testChatHeaderNeverOverlapsTheTranscriptViewport() {
-        launch("demo-research")
+    func testFloatingChatHeaderClearsFirstMessageAndKeepsControlsReachable() {
+        launch("demo-onboarding", extra: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryL"])
         let header = app.otherElements["chat.header"]
         let transcript = app.scrollViews["chat.transcript"]
         XCTAssertTrue(header.waitForExistence(timeout: 5))
         XCTAssertTrue(transcript.waitForExistence(timeout: 5))
         XCTAssertGreaterThan(header.frame.height, 0)
         XCTAssertGreaterThan(transcript.frame.height, 0)
+        let first = transcript.staticTexts["What should a new starter do in their first week?"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertTrue(first.isHittable)
         XCTAssertGreaterThanOrEqual(transcript.frame.minY, header.frame.maxY)
+        XCTAssertGreaterThanOrEqual(first.frame.minY, header.frame.maxY + 10)
+        let details = header.buttons["Bot details"]
+        // On iPad the scroll view can extend under the sidebar. Center within the detail column.
+        XCTAssertEqual(details.frame.midX, header.frame.midX, accuracy: 1)
+        let controls = [header.buttons["Open sidebar"], details, header.buttons["chat.voice"], header.buttons["Chat options"]]
+        for control in controls {
+            XCTAssertTrue(control.isHittable)
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(control.frame.width, 44)
+        }
+        for (left, right) in zip(controls, controls.dropFirst()) {
+            XCTAssertLessThanOrEqual(left.frame.maxX, right.frame.minX)
+        }
         capture("parity-readable-chat-header")
+        tap(details)
+        XCTAssertTrue(app.navigationBars["Bot details"].waitForExistence(timeout: 5))
+        tap(app.buttons["Done"])
+        tap(header.buttons["Chat options"])
+        tap(app.buttons["Chat history"])
+        XCTAssertTrue(app.navigationBars["Chat history"].waitForExistence(timeout: 5))
+    }
+
+    func testFloatingControlsReceiveTapsOverLongMessageText() {
+        launch("demo-research", extra: ["--demo-sidebar-collapsed", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXL"])
+        tap(app.textViews["chatComposer"])
+        let header = app.otherElements["chat.header"]
+        XCTAssertTrue(header.waitForExistence(timeout: 5))
+        capture("floating-header-over-long-reply")
+        tap(header.buttons["Bot details"])
+        XCTAssertTrue(app.navigationBars["Bot details"].waitForExistence(timeout: 5))
+        tap(app.buttons["Done"])
+        tap(header.buttons["Open sidebar"])
+        XCTAssertTrue(app.buttons["Close sidebar"].waitForExistence(timeout: 5))
     }
 
     func testDraftsStayWithTheirConversationAndSurviveRelaunch() {
@@ -610,7 +672,7 @@ final class CollectiveUIRegression: XCTestCase {
     }
 
     func testStoppingBeforeOutputShowsAnExplicitState() {
-        launch("demo-research", extra: ["--demo-stream-scenario", "delayed"])
+        launch("demo-research", extra: ["--demo-stream-scenario", "await-stop"])
         enterDraft("Offline immediate cancellation regression")
         tap(app.buttons["Send"])
         XCTAssertTrue(app.buttons["Stop"].waitForExistence(timeout: 10))

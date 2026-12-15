@@ -7,6 +7,7 @@ struct InboxView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var items: [InboxItem] = []
+    @State private var earlierUnread: Bool?
     @State private var isLoading: Bool = true
     @State private var errorText: String? = nil
 
@@ -27,7 +28,7 @@ struct InboxView: View {
                                 await markAllRead()
                             }
                         }
-                        .disabled(!items.contains(where: { !$0.read }))
+                        .disabled(!model.canMarkInboxRead(visibleItems: items, earlierUnread: earlierUnread))
                     }
                 }
         }
@@ -65,7 +66,9 @@ struct InboxView: View {
         guard let api = model.api else { return }
         isLoading = true
         do {
-            items = try await api.inbox()
+            let page = try await api.inboxPage()
+            items = page.items
+            earlierUnread = page.unreadCount.map { $0 > page.items.filter { !$0.read }.count }
             errorText = nil
         } catch {
             if !error.isCancellation && !error.isUnauthorized {
@@ -100,6 +103,7 @@ struct InboxView: View {
         guard let api = model.api else { return }
         do {
             try await api.markInboxRead(id: nil)
+            earlierUnread = false
             for index in items.indices {
                 items[index].read = true
             }

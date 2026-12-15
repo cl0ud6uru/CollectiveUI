@@ -116,8 +116,9 @@ const authConfig: NextAuthConfig = {
         let groupIds = Array.isArray(p.groups) ? (p.groups as string[]) : [];
         // Group overage: the token only says "go ask Graph".
         const claimNames = p._claim_names as Record<string, string> | undefined;
-        if (!groupIds.length && claimNames?.groups && account.access_token) {
-          groupIds = await fetchEntraGroupsViaGraph(account.access_token).catch(() => []);
+        if (!groupIds.length && claimNames?.groups) {
+          if (!account.access_token) throw new Error("Entra group membership could not be verified");
+          groupIds = await fetchEntraGroupsViaGraph(account.access_token);
         }
         const dbUser = await syncUserOnSignIn({
           upn,

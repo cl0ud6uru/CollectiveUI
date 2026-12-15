@@ -20,12 +20,13 @@ import { readEvents, type StoredEvent } from "./log";
 import { stopProviderRun } from "./provider-stop";
 import { closeOpenParts, openStreamIdsOf, rebuildMessage, replayFilter } from "./replay";
 import { finalizeRunTx, type FinalizeFrom } from "./state";
-import { abortQueuedRun } from "./store";
+import { abortQueuedRun, afterNativeApprovalExpired, expireNativeApprovalTx } from "./store";
 import { FINAL_STATUSES, runConfig, type AgentRun, type FinalStatus } from "./types";
 
 export const WORKER_LOST = "The worker running this reply stopped. Try again.";
 
 const STALE_BATCH = 20;
+const APPROVAL_EXPIRY_RETRY_MS = 30_000;
 const REQUEUE_BATCH = 100;
 const READ_BATCH = 1000;
 const PURGE_BATCH = 5000;
@@ -154,6 +155,39 @@ async function interruptStale(): Promise<number> {
   return n;
 }
 
+/** Settle unattended native approvals whose execution budget can no longer admit a decision. */
+export async function expireWaitingApprovals() {
+  const now = Date.now();
+  // Claim before settling each run separately. Other workers can take the next batch, and a failed
+  // audit or a worker exit leaves the claim eligible again after a short delay.
+  const { rows: candidates } = await db.execute<{ id: string }>(sql`
+    with candidates as materialized (
+      select id from ${agentRuns}
+      where status = 'waiting'
+        and (resume_state->'native'->'deadlineAt' <= to_jsonb(${now}::bigint)
+          or resume_state->'native'->'stepsUsed' >= resume_state->'native'->'maxSteps')
+        and coalesce(resume_state->'approvalExpiryRetryAt', '0'::jsonb) <= to_jsonb(${now}::bigint)
+      order by updated_at, id limit ${STALE_BATCH} for update skip locked
+    )
+    update ${agentRuns} set updated_at = now(),
+      resume_state = jsonb_set(resume_state, '{approvalExpiryRetryAt}', to_jsonb(${now + APPROVAL_EXPIRY_RETRY_MS}::bigint))
+    from candidates where ${agentRuns.id} = candidates.id
+    returning ${agentRuns.id}
+  `);
+  for (const { id } of candidates) {
+    try {
+      const expired = await db.transaction(async tx => {
+        const [run] = await tx.select().from(agentRuns)
+          .where(and(eq(agentRuns.id, id), eq(agentRuns.status, "waiting"))).for("update", { skipLocked: true });
+        return run && expireNativeApprovalTx(tx, run);
+      });
+      if (expired) await afterNativeApprovalExpired(expired);
+    } catch (err) {
+      console.error(`[runs] could not expire native approval for ${id}`, err);
+    }
+  }
+}
+
 async function requeueLost(afterMs: number): Promise<{ requeued: number; cancelled: number }> {
   // Touching updated_at claims the rows for this sweep (the next one waits requeueAfterMs again).
   const { rows } = await db.execute<{ id: string; segment: number; background: boolean; cancel_requested_at: Date | null }>(sql`
@@ -222,6 +256,11 @@ export async function reconcileRoutines(): Promise<number> {
       and rr.created_at < now() - ${ROUTINE_GRACE_MS}::int * interval '1 millisecond'
       and not exists (select 1 from ${agentRuns} ar where ar.routine_run_id = rr.id and ar.status in ('queued', 'running', 'waiting_tasks'))
       and (rr.status = 'running' or not exists (select 1 from ${agentRuns} ar where ar.routine_run_id = rr.id and ar.status = 'waiting'))
+      -- Legacy approvals with a conversation but no agent run are still answerable.
+      -- Exclude them before LIMIT so they cannot fill every recovery batch.
+      and (rr.status = 'running' or rr.conversation_id is null or exists (
+        select 1 from ${agentRuns} ar where ar.routine_run_id = rr.id
+      ))
     limit ${ROUTINE_BATCH}`);
   let n = 0;
   for (const rr of rows) {
@@ -314,6 +353,7 @@ export async function sweepRuns(opts: { startup?: boolean } = {}): Promise<Sweep
   await step("interrupting stale runs", async () => {
     out.interrupted = await interruptStale();
   });
+  await step("expiring native approvals", expireWaitingApprovals);
   await step("re-enqueueing lost runs", async () => {
     Object.assign(out, await requeueLost(opts.startup ? 0 : runConfig().requeueAfterMs));
   });

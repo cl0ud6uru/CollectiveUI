@@ -78,7 +78,9 @@ beforeEach(async () => {
   owner = (await loadPrincipal("owner"))!; member = (await loadPrincipal("member"))!; boss = (await loadPrincipal("boss"))!;
   await db.insert(schema.aiApps).values({ id: "model", name: "Fixture", model: "fixture", baseUrl: "https://fixture.invalid/v1", supportsTools: true });
   await db.insert(schema.bots).values({ id: "bot", name: "Action1", ownerId: "owner", appId: "model", visibility: "org", boundaries: "Check only unless the user explicitly requests changes." });
-  await db.insert(schema.conversations).values({ id: "chat", userId: "member", botId: "bot", appId: "model" });
+  // PGlite can timestamp separate inserts in the same millisecond. An entire turn
+  // created with its conversation is the legacy shared-transcript signature.
+  await db.insert(schema.conversations).values({ id: "chat", userId: "member", botId: "bot", appId: "model", createdAt: new Date("2025-01-01") });
   await db.insert(schema.messages).values([
     { id: "prompt", conversationId: "chat", role: "user", parts: [{ type: "text", text: "Check if KY workstations need critical updates installed." }] },
     { id: "reply", parentId: "prompt", conversationId: "chat", role: "assistant", parts: [toolPart(), { type: "text", text: "Critical updates are missing. Nothing was installed." }] },
@@ -96,6 +98,12 @@ async function approveSharedProcedures() {
 }
 
 describe("native learning with real PostgreSQL migrations", () => {
+  it("skips a legacy shared transcript even when the copied reply contains successful tool evidence", async () => {
+    await db.update(schema.messages).set({ createdAt: new Date("2025-01-01") }).where(eq(schema.messages.conversationId, "chat"));
+    expect(await reviewNativeRun("run")).toBe(0);
+    expect(fixture.generate).not.toHaveBeenCalled();
+  });
+
   it("shortlists through real MCP authorization and still rejects a revoked grant at dispatch", async () => {
     await db.insert(schema.aiApps).values({ id: "api", name: "Company API", provider: "openai", model: "gpt-6-luna", credentialMode: "org", apiKeyEnc: encrypt("fixture-key", AAD.appApiKey) });
     await db.insert(schema.settings).values({ key: "decisions", value: { toolShortlisting: true, providerAppId: "api" } });

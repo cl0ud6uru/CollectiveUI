@@ -7,7 +7,7 @@
  * (`tool-approval-response`), which posts it to Hermes and continues the same run: on the stream this process held
  * (runs.ts), else from the resume state saved with the pause. Turns that can't pause (delegates, group chats) deny.
  */
-import { nativeAttachments, type NativeAttachment } from "@/local-hermes/interactions";
+import { isAttachmentBase64, nativeAttachments, type NativeAttachment } from "@/local-hermes/interactions";
 import { randomUUID } from "node:crypto";
 import type {
   LanguageModelV4,
@@ -97,7 +97,7 @@ export function newestNativeAttachments(prompt: LanguageModelV4Prompt): NativeAt
       else {
         if (encoded.startsWith('data:') && !encoded.startsWith(`data:${p.mediaType};base64,`)) throw new HermesError('rejected', 400, 'Attachment media type does not match its inline bytes.');
         const data = encoded.startsWith('data:') ? encoded.slice(encoded.indexOf(',') + 1) : encoded;
-        if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data)) throw new HermesError('rejected', 400, 'Attachment bytes must be resolved before sending to Hermes.');
+        if (!isAttachmentBase64(data)) throw new HermesError('rejected', 400, 'Attachment bytes must be resolved before sending to Hermes.');
         bytes = Buffer.from(data, 'base64');
       }
     } else throw new HermesError('rejected', 400, 'Hermes cannot fetch attachment URLs or provider references.');
@@ -149,6 +149,8 @@ export class HermesLanguageModel implements LanguageModelV4 {
   async doStream(options: LanguageModelV4CallOptions): Promise<LanguageModelV4StreamResult> {
     // The consumer may cancel (Stop) while Hermes is still sending: writes after that are dropped, never thrown.
     let closed = false;
+    const cancelled = new AbortController();
+    const abortSignal = options.abortSignal ? AbortSignal.any([cancelled.signal, options.abortSignal]) : cancelled.signal;
     const stream = new ReadableStream<LanguageModelV4StreamPart>({
       start: (controller) => {
         const emit: Emit = (p) => {
@@ -160,7 +162,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
           }
         };
         emit({ type: "stream-start", warnings: [] });
-        void this.drive(options, emit)
+        void this.drive({ ...options, abortSignal }, emit)
           .catch((error: unknown) => {
             emit({ type: "error", error });
             emit({ type: "finish", finishReason: { unified: "error", raw: undefined }, usage: EMPTY_USAGE });
@@ -177,6 +179,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
       },
       cancel: () => {
         closed = true;
+        cancelled.abort();
       },
     });
     return { stream };
@@ -370,6 +373,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
     let settled = false;
     const onAbort = () => {
       if (parked || settled) return;
+      tap.close();
       void stopRun(target, runId).catch(() => {});
     };
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -394,6 +398,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
           reconnectAllowed = err.code !== "not_found";
           next = null;
         }
+        if (signal?.aborted) continue;
         if (next === "idle") {
           out(mapper.flushHeld());
           continue;
@@ -424,7 +429,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
           fromStatus = true;
           tap = new EventTap(async function* () {}, undefined, true);
         }
-        const step = mapper.onEvent(next);
+        const step = mapper.onEvent(next, fromStatus);
         if (step.approval && !interactive) {
           // Nobody can answer here: deny, and let Hermes carry on (its tool shows up as blocked).
           out(step.parts.filter((p) => p.type !== "tool-approval-request"));

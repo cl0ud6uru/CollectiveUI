@@ -2,9 +2,19 @@
 
 Historical design and upstream comparison. Authentication descriptions here are not current setup instructions. Use the [connection guide](../connections.md) and [stock Codex guide](../codex-harness.md) for the supported SIWC flow and operator gates.
 
-Companion to [backend-harness.md](./backend-harness.md). These facts were checked against primary sources
-(vendor source code, npm tarballs, official docs) on 2026-09-24/25 and pin the versions the plan targets.
-This is a dated research record, not the installed dependency or implemented runtime inventory. The later [Codex harness pilot](../codex-harness.md) has its own pin and supported scope. Re-verify these contracts before applying them to a different version; the experimental/undocumented classifications below describe the research baseline.
+Companion to the [backend harness design](./backend-harness.md). The September baseline records the vendor source, package versions and documentation checked on September 24–25, 2026 for the original plan. The December comparison follows the upstream releases available on December 10. The [Codex harness pilot](../codex-harness.md) documents its own runtime pin and supported scope.
+
+## Native harness comparison, December 10, 2026
+
+**Hermes Agent v1.0.0**, published December 8 (`2e0157d`), prunes older tool output under context pressure and keeps call/result groups together. It protects results the model has yet to act on when they fit. For a single long terminal result, it keeps the beginning and end so the model can see both the command's early output and its final status. Separately, an interrupted background subagent can resume in its original session and working directory, with automatic resumption available by configuration. [Release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.0) · [Compression algorithm](https://github.com/NousResearch/hermes-agent/blob/v1.0.0/website/docs/developer-guide/context-compression-and-caching.md#compression-algorithm) · [Tool output limits](https://github.com/NousResearch/hermes-agent/blob/v1.0.0/website/docs/user-guide/configuration.md#tool-output-truncation-limits)
+
+**OpenClaw v2026.12.8**, published December 10 (`d62c572`), bounds tool results according to the model's context window. The model gets the beginning, the end and an omitted-character count. When storage succeeds, it also gets a path to the full result. After a provider rejects an oversized request, OpenClaw can continue from settled tool results without repeating their actions. If all tools have finished but the user received no answer, an optional finalization call can produce one with tools disabled. [Release](https://github.com/openclaw/openclaw/releases/tag/v2026.12.8) · [Large tool results](https://github.com/openclaw/openclaw/blob/v2026.12.8/docs/tools/index.md#large-tool-results) · [Overflow recovery](https://github.com/openclaw/openclaw/blob/v2026.12.8/docs/concepts/compaction.md#auto-compaction) · [Settled tool finalization](https://github.com/openclaw/openclaw/blob/v2026.12.8/docs/plugins/sdk-agent-harness/sessions-and-results.md#settled-tool-finalization)
+
+**CollectiveUI.** A 30,000-character `fetch_url` result could exceed the default model input budget after the tool had already succeeded. The portal now shortens earlier tool output under pressure and can send excerpts of an oversized outstanding result. The model receives the original user request and tool call, and the conversation retains the full result for inspection. [Model context budgets](../operations/model-context-budget.md)
+
+Context notices appear as a warning toast on web and a banner on iOS and macOS, and each client renders tool details from the conversation record with iOS limiting its expanded output preview to 6,000 characters.
+
+## September 2026 research baseline
 
 **ChatGPT direct**
 - Endpoints:

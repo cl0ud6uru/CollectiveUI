@@ -53,7 +53,8 @@ try {
   const base = `http://127.0.0.1:${server.address().port}`;
   // Sample computed production CSS, including opacity compositing against the actual parent.
   const sample = button => button.evaluate(async element => {
-    getComputedStyle(element).backgroundColor;
+    // Flush pending style changes before enumerating their transitions.
+    getComputedStyle(element).getPropertyValue("background-color");
     await Promise.all(element.getAnimations().map(animation => animation.finished.catch(() => undefined)));
     const style = getComputedStyle(element);
     const channels = color => color.match(/[\d.]+/g).map(Number);

@@ -36,11 +36,12 @@ export default async function AdminToolsPage() {
     <div>
       <AdminHeader title="Bots & tools" description="Org-wide guardrails for bots: who can build them, which tools exist, and which actions always need a human." />
       <ToolSettingsForm
+        retiredBing={t.webSearch.provider === "bing"}
         initial={{
           disabledTools: t.disabledTools,
           enforcedApproval: t.enforcedApproval,
           fetchAllowlist: t.fetchAllowlist,
-          webSearch: { provider: t.webSearch.provider, url: t.webSearch.url, hasKey: !!t.webSearch.apiKeyEnc },
+          webSearch: { provider: t.webSearch.provider === "bing" ? "none" : t.webSearch.provider, url: t.webSearch.url, hasKey: t.webSearch.provider === "brave" && !!t.webSearch.apiKeyEnc },
           nativeSearch: t.nativeSearch,
           maxStepsCap: t.maxStepsCap,
           botCreation: t.botCreation,

@@ -61,7 +61,8 @@ beforeEach(async () => {
   await db.insert(schema.aiApps).values({ id: 'model', name: 'Company fixture', provider: 'openai', model: 'synthetic', supportsTools: true, isPublic: true });
   await db.insert(schema.settings).values({ key: 'tools', value: { utilityAppId: 'model' } });
   await db.insert(schema.bots).values({ id: 'bot', name: 'Ordinary native bot', ownerId: 'admin', appId: 'model', visibility: 'org' });
-  await db.insert(schema.conversations).values({ id: 'chat', userId: 'admin', botId: 'bot', appId: 'model', currentLeafId: 'reply' });
+  // Distinguish an ordinary native turn from a legacy transcript copied at conversation creation.
+  await db.insert(schema.conversations).values({ id: 'chat', userId: 'admin', botId: 'bot', appId: 'model', currentLeafId: 'reply', createdAt: new Date('2025-01-01') });
   await db.insert(schema.messages).values([
     { id: 'prompt', conversationId: 'chat', role: 'user', parts: [{ type: 'text', text: 'Remember my preferred report format.' }] },
     { id: 'reply', conversationId: 'chat', parentId: 'prompt', role: 'assistant', parts: [{ type: 'text', text: 'Synthetic reply.' }] },

@@ -14,7 +14,7 @@ vi.mock('@/db', async () => {
   return { db: drizzle(fixture.client, { schema }), schema };
 });
 vi.mock('@/lib/settings', () => ({ getSetting: async () => ({ webSearch: {} }), setSetting: vi.fn() }));
-vi.mock('@/lib/llm/chatgpt/store', () => ({ rewrapChatGPTSecrets: async () => 0 }));
+vi.mock('@/lib/llm/chatgpt/store', () => ({ rewrapChatGPTSecrets: async () => ({ changed: 0, deferred: {} }) }));
 vi.mock('@/lib/mcp/member-connections', () => ({ rewrapMemberMcpSecrets: async () => 0 }));
 import { db } from '@/db';
 import { remoteHermesConnections as connections, users } from '@/db/schema';

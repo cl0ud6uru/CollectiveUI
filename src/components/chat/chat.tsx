@@ -5,6 +5,7 @@ import { HermesTeamChatControls } from "./hermes-team-chat-controls";
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { indexMessageBranches } from "@/lib/chat/branches";
 import { chatSendFetch } from "@/lib/chat/send-fetch";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
@@ -57,29 +58,22 @@ export type TreeRow = {
   message: PortalUIMessage;
 };
 
-type RequestAdmission = { kind: "message" | "approval" | "regenerate"; responseReceived: boolean; succeeded: boolean };
+type RequestAdmission = {
+  kind: "message" | "approval" | "regenerate" | "appAction";
+  responseReceived: boolean;
+  succeeded: boolean;
+  messageId?: string;
+  body?: Record<string, unknown>;
+};
 
 function pathTo(rows: Map<string, TreeRow>, leafId: string | null): TreeRow[] {
   const out: TreeRow[] = [];
   let cur = leafId ? rows.get(leafId) : undefined;
   while (cur) {
-    out.unshift(cur);
+    out.push(cur);
     cur = cur.parentId ? rows.get(cur.parentId) : undefined;
   }
-  return out;
-}
-
-function childrenOf(rows: Map<string, TreeRow>, parentId: string | null) {
-  return [...rows.values()].filter((r) => r.parentId === parentId).sort((a, b) => a.createdAt - b.createdAt);
-}
-
-function descendLatest(rows: Map<string, TreeRow>, fromId: string) {
-  let cur = fromId;
-  for (;;) {
-    const kids = childrenOf(rows, cur);
-    if (!kids.length) return cur;
-    cur = kids[kids.length - 1].id;
-  }
+  return out.reverse();
 }
 
 const nowMs = () => Date.now();
@@ -125,6 +119,12 @@ export function Chat({
   const closeBrowser = useCallback(() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }, []);
   const [voiceActive, setVoiceActive] = useState(false);
   const [started, setStarted] = useState(!isNew);
+  const [persisted, setPersisted] = useState(!isNew);
+  const retryController = useRef<AbortController | null>(null);
+  const [checkingRetry, setCheckingRetry] = useState(false);
+  const appConfirmationInFlight = useRef(false);
+  const [confirmingAppAction, setConfirmingAppAction] = useState(false);
+  useEffect(() => () => retryController.current?.abort(), []);
   const [stopState, setStopState] = useState<"idle" | "pending" | "unconfirmed">("idle");
   const stopAttempt = useRef<Promise<boolean> | null>(null);
   const stopController = useRef<AbortController | null>(null);
@@ -178,7 +178,8 @@ export function Chat({
   const [commandOutput, setCommandOutput] = useState<{ scope: string; result: CommandResult } | null>(null);
   const [catalogState, setCatalogState] = useState<{ scope: string; version: number; value: HermesCommandCatalog | null; error?: boolean } | null>(null);
   const [catalogVersion, setCatalogVersion] = useState(0);
-  const catalog = catalogState?.scope === commandScope && catalogState.version === catalogVersion ? catalogState.value : null;
+  const scopedCatalog = catalogState?.scope === commandScope ? catalogState : null;
+  const catalog = scopedCatalog?.version === catalogVersion && !scopedCatalog.error ? scopedCatalog.value : null;
   const commandAttempt = useRef<{ scope: string; text: string; nextId: string } | null>(null);
   const commandRevisions = useRef(new Map<string, number>());
   const hermes = target?.hermes === true && target.kind !== "group";
@@ -205,19 +206,28 @@ export function Chat({
           if (value.backend === "hermes") commandRevisions.current.set(commandScope, Math.max(commandRevisions.current.get(commandScope) ?? 0, value.revision));
           setCatalogState({ scope: commandScope, version: catalogVersion, value: value.backend === "hermes" ? value : null });
         }
-      }).catch(() => { if (!ac.signal.aborted) setCatalogState({ scope: commandScope, version: catalogVersion, value: null, error: true }); });
+      }).catch(() => {
+        // Keep the last known command list for this chat without reusing stale model or approval state.
+        if (!ac.signal.aborted) setCatalogState(previous => ({
+          scope: commandScope, version: catalogVersion, error: true,
+          value: previous?.scope === commandScope ? previous.value : null,
+        }));
+      });
     return () => ac.abort();
   }, [hermes, conversationId, target?.kind, target?.id, commandScope, catalogVersion]);
 
+  const composerCommandList = target ? composerCommands({
+    kind: target.kind, hermes, embedded, skills, catalogCommands: scopedCatalog?.value?.commands,
+  }) : undefined;
   const hermesCommands = hermes ? {
     models: catalog?.models.available ? catalog.models.items : [],
     routes: catalog?.modelRoutes ?? [],
     requested: catalog?.requestedModel ?? null,
-    discoveryNote: !catalog ? (catalogState?.scope === commandScope && catalogState.error ? "Discovery unavailable; local controls still work." : "Checking Hermes capabilities… Local controls are ready.")
-      : catalog.capabilityWarning ?? (!catalog.skills.available ? "Skills discovery unavailable. /skills explains; chat still works." : "Skills are discoverable with /skills; native invocation is not available yet."),
+    discoveryNote: !catalog ? (scopedCatalog?.error ? "Discovery unavailable. Local controls still work." : "Checking Hermes capabilities… Local controls are ready.")
+      : catalog.capabilityWarning ?? (!composerCommandList?.some(c => c.value === "/skills") ? ""
+        : !catalog.skills.available ? "Skills discovery unavailable. Use /skills for details." : "Use /skills to browse skills. Native invocation is unavailable."),
   } : undefined;
   const commandResult = commandOutput?.scope === commandScope ? commandOutput.result : null;
-  const composerCommandList = target ? composerCommands({ kind: target.kind, hermes, embedded, skills }) : undefined;
   const voiceTarget = target?.kind === "app" ? { appId: target.id, ...(started ? { conversationId } : {}) }
     : target?.kind === "bot" ? { botId: target.id, ...(started ? { conversationId } : {}) } : undefined;
 
@@ -231,6 +241,7 @@ export function Chat({
     Object.fromEntries(initialRows.map((r) => [r.id, r.feedback])),
   );
   const requestAdmission = useRef<RequestAdmission | null>(null);
+  const [failedAdmission, setFailedAdmission] = useState<RequestAdmission | null>(null);
   const rejectedSubmissionId = useRef<string | null>(null);
 
   const transport = useMemo(
@@ -240,7 +251,11 @@ export function Chat({
         fetch: async (input, init) => {
           const admission = init?.method?.toUpperCase() === "POST" ? requestAdmission.current : null;
           const response = await chatSendFetch(() => { if (!isNew && target?.kind === "bot") router.refresh(); })(input, init);
-          if (admission) { admission.responseReceived = true; admission.succeeded = response.ok; }
+          if (admission) {
+            admission.responseReceived = true;
+            admission.succeeded = response.ok;
+            if (response.ok) setPersisted(true);
+          }
           return response;
         },
         // appId/botId arrive per request (see targetBody) and only matter for a brand-new conversation.
@@ -248,10 +263,13 @@ export function Chat({
           const base = { ...body, conversationId };
           const last = messages[messages.length - 1];
           if (body?.appAction) {
-            requestAdmission.current = { kind: 'message', responseReceived: false, succeeded: false };
-            return { body: { ...base, parentId: body.parentId ?? last?.id } };
+            requestAdmission.current = { kind: "appAction", responseReceived: false, succeeded: false, body };
+            return { body: base };
           }
-          requestAdmission.current = { kind: trigger === "regenerate-message" ? "regenerate" : last?.role === "assistant" ? "approval" : "message", responseReceived: false, succeeded: false };
+          requestAdmission.current = {
+            kind: trigger === "regenerate-message" ? "regenerate" : last?.role === "assistant" ? "approval" : "message",
+            responseReceived: false, succeeded: false, messageId: last?.id, body,
+          };
           if (trigger === "regenerate-message") {
             return { body: { ...base, regenerate: true, parentId: last?.id } };
           }
@@ -290,9 +308,14 @@ export function Chat({
     },
     onFinish: () => upsertConversation({ id: conversationId, updatedAt: new Date().toISOString() }),
     onError: (err) => {
+      setFailedAdmission(requestAdmission.current);
       let msg = err.message;
       try {
-        msg = JSON.parse(err.message).error ?? msg;
+        const detail = JSON.parse(err.message);
+        if (detail.savedConversationId === conversationId && detail.unsavedMessageId === requestAdmission.current?.messageId) {
+          setPersisted(true);
+        }
+        msg = detail.error ?? msg;
       } catch {}
       toast.error(msg || "Something went wrong");
     },
@@ -307,29 +330,26 @@ export function Chat({
   })).join("|");
   useEffect(() => { if (taskChanges) window.dispatchEvent(new Event("recent-tasks-changed")); }, [taskChanges]);
 
-  // The server refused the request before saving anything (busy, over the reply limit, …): take the message back into
-  // the composer, or show an answer's approval cards again, so what's on screen matches what's stored.
-  const sentReplyMention = useRef<{ messageId: string; mention: string | null } | null>(null);
+  // Recover the exact unsaved draft or the server's current state of a rejected approval submission.
+  const submittedDraft = useRef<{ messageId: string; text: string; mention: string | null } | null>(null);
   const rejectedDraft = useRef<{ messageId: string; text: string; files: UploadedFile[]; reply?: ReplyContext; mention: string | null } | null>(null);
   useEffect(() => {
     if (!error) return;
-    let body: { unsavedMessageId?: unknown; retryApprovalMessageId?: unknown } | null = null;
+    let body: { unsavedMessageId?: unknown; approvalState?: { messageId?: unknown; parts?: PortalUIMessage["parts"] } } | null = null;
     try {
-      body = JSON.parse(error.message) as { unsavedMessageId?: unknown; retryApprovalMessageId?: unknown };
+      body = JSON.parse(error.message);
     } catch {}
     const last = messages.at(-1);
     if (last?.role === "user" && body?.unsavedMessageId === last.id) {
       rejectedSubmissionId.current = last.id;
-      rejectedDraft.current = { messageId: last.id, text: last.parts.map((p) => (p.type === "text" ? p.text : "")).join(""),
+      // A literal slash message has already been unescaped in the transcript. Restore the composer input.
+      const draft = submittedDraft.current?.messageId === last.id ? submittedDraft.current : null;
+      rejectedDraft.current = { messageId: last.id, text: draft?.text ?? last.parts.map((p) => (p.type === "text" ? p.text : "")).join(""),
         files: last.parts.flatMap(part => part.type === "file" ? [{ id: part.url, url: part.url, filename: part.filename ?? "Attachment", mediaType: part.mediaType }] : []),
-        reply: last.metadata?.replyTo, mention: sentReplyMention.current?.messageId === last.id ? sentReplyMention.current.mention : null };
+        reply: last.metadata?.replyTo, mention: draft?.mention ?? null };
       setMessages(messages.slice(0, -1));
-    } else if (last?.role === "assistant" && body?.retryApprovalMessageId === last.id) {
-      const reopened = last.parts.map((p) => {
-        if (!isToolUIPart(p) || p.state !== "approval-responded") return p;
-        return { ...p, state: "approval-requested", approval: { id: p.approval.id } } as unknown as typeof p;
-      });
-      setMessages([...messages.slice(0, -1), { ...last, parts: reopened }]);
+    } else if (last?.role === "assistant" && body?.approvalState?.messageId === last.id && Array.isArray(body.approvalState.parts)) {
+      setMessages([...messages.slice(0, -1), { ...last, parts: body.approvalState.parts }]);
     } else return;
     clearError();
   }, [error, messages, setMessages, clearError]);
@@ -363,12 +383,20 @@ export function Chat({
   /** Remember the current path before replacing it (branch switch, edit, regenerate). */
   const keepCurrentBranch = () => setStored(tree);
 
+  const branches = useMemo(() => indexMessageBranches(tree.values()), [tree]);
+  const failedMessage = messages.at(-1);
+  // A partial assistant reply already proves the prompt was admitted. Keep its normal quote and regenerate actions.
+  const retryAdmission = status === "error" && failedAdmission?.kind === "message" &&
+    failedMessage?.role === "user" && failedMessage.id === failedAdmission.messageId ? failedAdmission : null;
+  const savedGroupPrompt = status === "ready" && target?.kind === "group" && failedMessage?.role === "user"
+    && stored.has(failedMessage.id) && !branches.siblings(failedMessage.id).some(child => tree.get(child.id)?.message.role === "assistant");
+
   const streamingBusy = status === "submitted" || status === "streaming";
   const voiceSyncVersion = useRef(0);
   const chatStreamingRef = useRef(streamingBusy);
   useEffect(() => { chatStreamingRef.current = streamingBusy; }, [streamingBusy]);
   const awaitingTasks = hasPendingAsyncTasks(messages.at(-1));
-  const busy = streamingBusy || awaitingTasks || stopState !== "idle";
+  const busy = streamingBusy || confirmingAppAction || awaitingTasks || stopState !== "idle";
   const streamStatusRef = useRef(status);
   useEffect(() => { streamStatusRef.current = status; }, [status]);
 
@@ -498,12 +526,12 @@ export function Chat({
   const branchInfo = useCallback(
     (m: PortalUIMessage, index: number): BranchInfo | undefined => {
       const parentId = index > 0 ? messages[index - 1].id : null;
-      const siblings = childrenOf(tree, parentId);
+      const siblings = branches.siblings(parentId);
       if (siblings.length < 2) return undefined;
       const idx = siblings.findIndex((s) => s.id === m.id);
       const go = (to: number) => {
-        if (busy) return;
-        const leaf = descendLatest(tree, siblings[to].id);
+        if (busy || retryAdmission) return;
+        const leaf = branches.latestLeaf(siblings[to].id);
         setStored(tree);
         setReplyState(null);
         composerRef.current?.setReplyMention(null);
@@ -512,7 +540,7 @@ export function Chat({
       };
       return { index: idx, total: siblings.length, onPrev: () => go(idx - 1), onNext: () => go(idx + 1) };
     },
-    [messages, tree, busy, setMessages, conversationId],
+    [messages, tree, branches, busy, retryAdmission, setMessages, conversationId],
   );
 
   function begin() {
@@ -530,6 +558,7 @@ export function Chat({
   }
 
   async function syncVoiceConversation() {
+    setPersisted(true);
     begin();
     if (streamingBusy) return;
     const version = ++voiceSyncVersion.current;
@@ -586,7 +615,7 @@ export function Chat({
       if (!response.ok) throw new Error(result.error ?? "Command failed. Your draft has been kept.");
       setCommandOutput({ scope: commandScope, result });
       commandAttempt.current = null;
-      if (result.conversationId) begin();
+      if (result.conversationId) { setPersisted(true); begin(); }
       if (result.revision !== undefined) {
         commandRevisions.current.set(commandScope, Math.max(commandRevisions.current.get(commandScope) ?? 0, result.revision));
         setCatalogVersion((v) => v + 1);
@@ -606,7 +635,7 @@ export function Chat({
   }
   async function send(text: string, files: UploadedFile[], selectedReply = replyTo, ownedMention = composerRef.current?.getReplyMention() ?? null): Promise<boolean> {
     if (searchPendingRef.current) return false;
-    if (stopState !== "idle") return false;
+    if (stopState !== "idle" || retryAdmission || retryController.current || appConfirmationInFlight.current) return false;
     if (!target || unavailable) { toast.error("Pick a model or bot first"); return false; }
     const parsed = parseHermesInput(text);
     const localFresh = target.kind === "bot" && parsed.kind === "command" && ["new", "reset"].includes(parsed.name);
@@ -615,7 +644,7 @@ export function Chat({
     if (busy && !(await stopReply())) return false;
     begin();
     const messageId = newId();
-    sentReplyMention.current = { messageId, mention: ownedMention };
+    submittedDraft.current = { messageId, text, mention: ownedMention };
     sendMessage(
       {
         id: messageId,
@@ -630,8 +659,20 @@ export function Chat({
 
   const appResults = useRef<{ instanceId: string; actionId: string }[]>([]);
   const appActionsSeen = useRef(new Set<string>());
-  const appConfirmationInFlight = useRef(false);
   const [, refreshAppResults] = useState(0);
+  // resumeStream waits for headers before setting submitted. Lock the composer
+  // and the queue during that gap, including when a user retries an action.
+  const confirmAppAction = useCallback(async (body: Record<string, unknown>) => {
+    if (appConfirmationInFlight.current) return;
+    appConfirmationInFlight.current = true;
+    setConfirmingAppAction(true);
+    try {
+      await resumeStream({ body });
+    } finally {
+      appConfirmationInFlight.current = false;
+      setConfirmingAppAction(false);
+    }
+  }, [resumeStream]);
   useEffect(() => {
     const receive = (event: Event) => {
       const detail = (event as CustomEvent).detail;
@@ -644,12 +685,67 @@ export function Chat({
     return () => window.removeEventListener("mcp-app-action", receive);
   }, [conversationId]);
   useEffect(() => {
-    if (!busy && !awaitingApproval && !unavailable && !searchPendingRef.current && !appConfirmationInFlight.current && appResults.current.length) {
-      appConfirmationInFlight.current = true;
-      void resumeStream({ body: { ...targetBody, parentId: lastMessageIdRef.current, appAction: appResults.current.shift()! } })
-        .finally(() => { appConfirmationInFlight.current = false; refreshAppResults(v => v + 1); });
+    if (status === "ready" && lastMessage?.role === "assistant" && !busy && !awaitingApproval && !unavailable &&
+        !searchPendingRef.current && !checkingRetry && !retryController.current && !appConfirmationInFlight.current && appResults.current.length) {
+      void confirmAppAction({ parentId: lastMessage.id, appAction: appResults.current.shift()! });
     }
   });
+
+  async function retryReply() {
+    if (retryController.current || searchPendingRef.current || stopTarget.current) return;
+    // A write has already happened. Only replay its idempotent confirmation.
+    if (status === "error" && failedAdmission?.kind === "appAction") {
+      if (failedAdmission.body) await confirmAppAction(failedAdmission.body);
+      return;
+    }
+    if ((!retryAdmission && !savedGroupPrompt) || !failedMessage) {
+      cancelReply();
+      await regenerate({ body: targetBody });
+      return;
+    }
+
+    // A disconnected POST might already have committed. Check the server before deciding
+    // whether to reattach to the saved turn or repeat the exact same message identity.
+    const requestBody = retryAdmission?.body ?? targetBody;
+    const controller = new AbortController();
+    retryController.current = controller;
+    setCheckingRetry(true);
+    try {
+      const response = await fetch(`/api/chat/${conversationId}`, { cache: "no-store", signal: controller.signal });
+      if (!response.ok && !(isNew && response.status === 404)) throw new Error("Could not check whether your message was saved. Try again when connected.");
+      const snapshot: ConversationSnapshot | null = response.ok ? await response.json() : null;
+      if (controller.signal.aborted) return;
+      if (snapshot) setPersisted(true);
+      if (snapshot?.initialRows.some(row => row.id === failedMessage.id)) {
+        const rows = new Map(snapshot.initialRows.map(row => [row.id, row]));
+        const savedGroupReply = target?.kind === "group" && snapshot.initialLeafId === failedMessage.id
+          ? snapshot.initialRows.findLast(row => row.parentId === failedMessage.id && row.message.role === "assistant")
+          : undefined;
+        setStored(rows);
+        setMessages(pathTo(rows, savedGroupReply?.id ?? snapshot.initialLeafId).map(row => row.message));
+        clearError();
+        if (snapshot.resume) await resumeStream();
+        else if (!snapshot.run && !savedGroupReply && snapshot.initialLeafId === failedMessage.id) {
+          if (target?.kind === "group") {
+            // Group replies run inside the request. Ask the server to reclaim the prompt only if its owner has settled.
+            await sendMessage({ ...failedMessage, messageId: failedMessage.id }, { body: { ...requestBody, recoverGroupReply: true } });
+          } else {
+            // Queue dispatch can fail after a direct prompt commits.
+            await regenerate({ messageId: failedMessage.id, body: requestBody });
+          }
+        }
+      } else if (retryAdmission) {
+        await sendMessage({ ...failedMessage, messageId: failedMessage.id }, { body: requestBody });
+      } else {
+        throw new Error("The saved group prompt changed. Reload this conversation.");
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted) toast.error(cause instanceof Error ? cause.message : "Could not check message status.");
+    } finally {
+      if (!controller.signal.aborted) setCheckingRetry(false);
+      retryController.current = null;
+    }
+  }
 
   function editMessage(index: number, text: string) {
     if (searchPendingRef.current || busy || unavailable) return;
@@ -740,8 +836,18 @@ export function Chat({
     <div className="flex h-full">
       <div ref={paneRef} className="@container/chat-pane flex h-full min-w-0 flex-1 flex-col">
         {/* Header */}
-        <header ref={headerRef} className={cn("shrink-0 gap-2 px-2 md:px-3", centeredBotHeader ? "grid grid-cols-[minmax(0,1fr)_auto] items-start pt-2 pb-3" : target?.kind === "group" ? "flex min-h-14 flex-wrap items-center justify-between py-1" : "flex h-14 items-center justify-between", overlayHeader && styles.overlay)}>
-          <div className={cn("flex min-w-0 max-w-full items-center gap-1", centeredBotHeader && "z-10 col-start-1 row-start-1 justify-self-start", styles.controls)}>
+        <header ref={headerRef} className={cn(
+          "shrink-0 gap-x-2 px-2 md:px-3",
+          centeredBotHeader
+            ? "grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-1 gap-y-1 pt-2 pb-3"
+            : "flex min-h-14 flex-wrap items-center justify-between py-1",
+          overlayHeader && styles.overlay,
+        )}>
+          <div className={cn(
+            "flex min-w-0 max-w-full items-center gap-1",
+            centeredBotHeader ? "z-10 col-start-1 row-start-1 justify-self-start" : target?.kind === "bot" ? "flex-[1_1_13rem]" : "flex-[1_1_8rem]",
+            styles.controls,
+          )}>
             <button onClick={() => setMobileOpen(true)} className="rounded-lg p-2 text-muted hover:bg-hover md:hidden" aria-label="Open sidebar">
               <MenuIcon className="h-5 w-5" />
             </button>
@@ -760,9 +866,13 @@ export function Chat({
               />
             )}
           </div>
-          <div className={cn("flex shrink-0 items-center gap-1", target?.kind === "group" && "ml-auto", centeredBotHeader && "z-10 col-start-2 row-start-1 justify-self-end", styles.controls)}>
+          <div className={cn(
+            "ml-auto flex max-w-full flex-wrap items-center justify-end gap-0.5 @min-[24rem]/chat-pane:gap-1",
+            centeredBotHeader && "z-10 col-start-2 row-start-1 justify-self-end @min-[50rem]/chat-pane:max-w-[calc(50%-3rem)]",
+            styles.controls,
+          )}>
             {voiceTarget && <VoiceControl key={`${target?.kind}:${target?.id}`} target={voiceTarget} conversationId={conversationId} name={target?.name ?? "Assistant"} icon={target?.icon}
-              disabled={unavailable || searchPending || (!voiceActive && busy)} onActiveChange={setVoiceActive}
+              disabled={unavailable || searchPending || !!retryAdmission || (!voiceActive && busy)} onActiveChange={setVoiceActive}
               onConversationChange={() => { void syncVoiceConversation().catch(() => {}); }}
               chatContext={streamingBusy ? [] : messages.slice(-8).map(m => ({ id: m.id, role: m.role, text: m.parts.map(p => p.type === "text" ? p.text : "").join("") }))} />}
             {user.isAdmin && <SpendingHealth />}
@@ -872,7 +982,7 @@ export function Chat({
                   {target.description && <p className="mt-2 max-w-lg text-sm text-muted wrap-anywhere">{target.description}</p>}
                 </div>
               ) : (
-                <h1 className="mb-8 text-center text-[28px] font-normal">{branding.welcomeText}</h1>
+                <h1 className="mb-7 text-center text-[26px] font-medium tracking-tight text-balance wrap-anywhere sm:text-3xl">{branding.welcomeText}</h1>
               )}
             </> : (
               <div className={cn("mx-auto w-full max-w-3xl px-4 pb-8 pt-4 md:px-6", bubbles ? "space-y-3" : "space-y-6", overlayHeader && styles.messages)}>
@@ -880,14 +990,14 @@ export function Chat({
                 {messages.map((m, i) => [
                   <TimeDivider key={`t-${m.id}`} at={m.metadata?.createdAt} previous={i > 0 ? messages[i - 1].metadata?.createdAt : undefined} />,
                   m.role === "user" ? (
-                    <UserMessage key={m.id} message={m} branch={branchInfo(m, i)} onEdit={busy || unavailable || searchPending ? undefined : (t) => editMessage(i, t)} onReply={busy || unavailable || searchPending ? undefined : () => chooseReply(m)} variant={variant} tint={tint} />
+                    <UserMessage key={m.id} message={m} branch={branchInfo(m, i)} onEdit={busy || unavailable || searchPending || retryAdmission ? undefined : (t) => editMessage(i, t)} onReply={busy || unavailable || searchPending || retryAdmission ? undefined : () => chooseReply(m)} variant={variant} tint={tint} />
                   ) : (
                     <AssistantMessage
                       key={m.id}
                       variant={variant}
                       message={m}
-                      readOnly={unavailable || searchPending || stopState !== "idle"}
-                      onReply={busy || unavailable || searchPending ? undefined : index => chooseReply(m, index)}
+                      readOnly={unavailable || searchPending || !!retryAdmission || stopState !== "idle"}
+                      onReply={busy || unavailable || searchPending || retryAdmission ? undefined : index => chooseReply(m, index)}
                       streaming={busy && i === messages.length - 1}
                       isLast={i === lastAssistantIdx}
                       branch={branchInfo(m, i)}
@@ -899,7 +1009,7 @@ export function Chat({
                         void setMessageFeedback(conversationId, m.id, v);
                       }}
                       onRegenerate={
-                        busy || unavailable || searchPending
+                        busy || unavailable || searchPending || retryAdmission || messages[i - 1]?.role !== "user"
                           ? undefined
                           : () => {
                               if (searchPendingRef.current) return;
@@ -919,15 +1029,24 @@ export function Chat({
                     indented={target?.kind === "bot" && messages.at(-1)?.role === "assistant" && hasContent(messages.at(-1)!)} />
                 )}
                 {!bubbles && status === "submitted" && messages[messages.length - 1]?.role === "user" && <span className="streaming-dot" />}
+                {savedGroupPrompt && !unavailable && (
+                  <div className="rounded-2xl border border-border p-3 text-sm">
+                    The group has no saved reply yet. Retrying may repeat tool actions the group already completed.{" "}
+                    <button disabled={searchPending || checkingRetry || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => void retryReply()}>
+                      Recover group reply
+                    </button>
+                  </div>
+                )}
                 {error && status === "error" && (
                   <div role="alert" className="rounded-2xl border border-danger/30 bg-danger/5 p-3 text-sm text-danger">
                     {errorText(error)}{" "}
+                    {retryAdmission && target?.kind === "group" && <span>If the reply was lost, retrying may repeat tool actions already completed by the group. </span>}
                     {/Connected accounts/.test(errorText(error)) && (
                       <Link href="/settings?tab=connected-accounts" className="mr-2 underline">
                         Open settings
                       </Link>
                     )}
-                    <button disabled={unavailable || searchPending || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => { if (!searchPendingRef.current && !stopTarget.current) { cancelReply(); regenerate({ body: targetBody }); } }}>
+                    <button disabled={unavailable || searchPending || checkingRetry || confirmingAppAction || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => void retryReply()}>
                       Retry
                     </button>
                   </div>
@@ -937,7 +1056,7 @@ export function Chat({
           </div>
           <div className={empty ? "mb-auto w-full max-w-3xl shrink-0" : "relative mx-auto w-full max-w-3xl px-4 pb-3 md:px-6"}>
               {/* Replies fade out under the composer instead of colliding with it. */}
-              {!empty && <div aria-hidden className="pointer-events-none absolute inset-x-0 -top-8 h-8 bg-gradient-to-t from-bg to-transparent" />}
+              {!empty && !atBottom && <div aria-hidden className="pointer-events-none absolute inset-x-0 -top-8 h-8 bg-gradient-to-t from-bg to-transparent" />}
               {!empty && !atBottom && (
                 <button
                   onClick={() => {
@@ -951,18 +1070,18 @@ export function Chat({
                 </button>
               )}
               {commandResult && <CommandResultCard result={commandResult} onClose={() => setCommandOutput(null)} />}
-              {hermes && (!catalog || catalog.commands.some(c => c.name === "yolo")) && <SessionYoloStatus state={catalog?.yolo} />}
+              {hermes && composerCommandList?.some(c => c.value === "/yolo") && <SessionYoloStatus state={catalog?.yolo} />}
               <Composer
-                tools={target && <NativeSearchControl key={`${target.kind}:${target.id}`} target={target} conversationId={conversationId} started={started} busy={busy} onChange={searchChanged} />}
+                tools={target && <NativeSearchControl key={`${target.kind}:${target.id}`} target={target} conversationId={conversationId} started={persisted} busy={busy || !!retryAdmission} onChange={searchChanged} />}
                 ref={composerRef}
                 focusState={composerFocusState}
                 autoFocus={empty}
                 onSend={send}
                 onStop={stopReply}
                 voiceActive={voiceActive}
-                busy={busy}
+                busy={busy && (!confirmingAppAction || streamingBusy)}
                 stopping={stopState === "pending"}
-                sendDisabled={stopState !== "idle"}
+                sendDisabled={stopState !== "idle" || !!retryAdmission || checkingRetry || confirmingAppAction}
                 disabled={!target || unavailable || searchPending}
                 skills={skills}
                 hermesCommands={hermesCommands}
@@ -976,13 +1095,13 @@ export function Chat({
               {empty && target?.kind === "bot" && !!target.starters?.length && (
                 <div className="mt-4 flex flex-wrap justify-center gap-2">
                   {target.starters.map((s) => (
-                    <button key={s} onClick={() => void composerRef.current?.submit(s)} disabled={unavailable || searchPending} className="rounded-full border border-border px-4 py-2 text-sm text-muted hover:bg-hover hover:text-fg">
+                    <button key={s} onClick={() => void composerRef.current?.submit(s)} disabled={unavailable || searchPending} className="min-h-11 max-w-full rounded-full border border-border px-4 py-2 text-sm wrap-anywhere text-muted hover:bg-hover hover:text-fg focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50">
                       {s}
                     </button>
                   ))}
                 </div>
               )}
-              {!empty && <p className="mt-2 text-center text-xs text-subtle">AI can make mistakes. Check important info.</p>}
+              {!empty && <p className="mt-2 text-center text-xs text-muted">AI can make mistakes. Check important info.</p>}
           </div>
         </div>
       </div>
@@ -1007,14 +1126,14 @@ export function Chat({
 /** Center on the conversation pane; narrow panes give the controls their own row. */
 function BotHeader({ bot, state, status }: { bot: TargetOption; state: BlobState; status: string | null }) {
   return (
-    <div className="col-span-2 col-start-1 row-start-2 flex min-w-0 flex-col items-center gap-1 px-2 text-center @min-[50rem]/chat-pane:row-start-1">
+    <div className="col-span-2 col-start-1 row-start-2 flex min-w-0 items-center justify-center gap-2 px-2 @min-[36rem]/chat-pane:flex-col @min-[36rem]/chat-pane:gap-1 @min-[36rem]/chat-pane:text-center @min-[50rem]/chat-pane:row-start-1">
       {/* Scale the whole avatar so sprite cells and emoji fallbacks keep their proportions. */}
-      <div className={cn("h-16 w-16 @min-[36rem]/chat-pane:h-[84px] @min-[36rem]/chat-pane:w-[84px]", styles.avatar)}>
-        <BotAvatar botId={bot.id} value={bot.icon} size={84} state={state} className="origin-top-left scale-[0.761905] @min-[36rem]/chat-pane:scale-100" />
+      <div className={cn("size-[36px] shrink-0 @min-[36rem]/chat-pane:size-[84px]", styles.avatar)}>
+        <BotAvatar botId={bot.id} value={bot.icon} size={84} state={state} className="origin-top-left scale-[0.428571] @min-[36rem]/chat-pane:scale-100" />
       </div>
-      <div className={cn("w-full min-w-0 max-w-lg leading-tight", styles.identity)}>
+      <div className={cn("min-w-0 max-w-lg leading-tight", styles.identity)}>
         <h1 title={bot.name} className="truncate text-[15px] font-medium">{bot.name}</h1>
-        <div title={status ?? bot.label ?? undefined} aria-live="polite" className={cn("truncate text-xs", state === "waiting" ? "text-warn" : state === "idle" ? "text-subtle" : "text-working")}>
+        <div title={status ?? bot.label ?? undefined} aria-live="polite" className={cn("truncate text-xs", state === "waiting" ? "text-warn" : state === "idle" ? "text-muted" : "text-working")}>
           {status ?? bot.label ?? "Ready"}
         </div>
       </div>

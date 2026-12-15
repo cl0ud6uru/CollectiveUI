@@ -59,6 +59,9 @@ export const AAD = {
   chatgptDeviceAuth: "chatgpt_device_logins.device_auth_enc",
   /** Row-bound: "<column>|<server id>". */
   mcpIdentitySecret: "mcp_servers.identity_secret_enc",
+  mcpAppPayload: (id: string) => `mcp_app_instances.payload_enc|${id}`,
+  mcpAppResult: (id: string) => `mcp_app_actions.result_enc|${id}`,
+  companionPayload: (id: string, userId: string) => `chatgpt_companion_attempts.payload_enc|${id}|${userId}`,
 } as const;
 
 export function encrypt(plain: string, aad?: string): string {

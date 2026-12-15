@@ -9,8 +9,10 @@ const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const password = "Synthetic-header!42";
 const bot = "headerHermes";
 const longName = "A very long bot name for a thoughtful research and planning companion ".repeat(3);
-const avatar = (page: Page, id = bot) => page.locator(`header [data-bot-avatar="${id}"]`);
-const detailsToggle = (page: Page) => page.locator("main header").getByRole("button", { name: /^(Show|Hide) bot details$/ });
+// The workspace and agent browser can also mount headers inside the main landmark.
+const chatHeader = (page: Page) => page.locator("main header:has(h1)");
+const avatar = (page: Page, id = bot) => chatHeader(page).locator(`[data-bot-avatar="${id}"]`);
+const detailsToggle = (page: Page) => chatHeader(page).getByRole("button", { name: /^(Show|Hide) bot details$/ });
 const detailsPanel = (page: Page) => page.getByRole("complementary", { name: "Hermes activity and outputs" });
 
 test.beforeAll(async () => {
@@ -56,28 +58,40 @@ test.beforeEach(async ({ page }) => {
 });
 
 async function geometry(page: Page, id = bot) {
-  const header = page.locator("main header");
+  const header = chatHeader(page);
   // Read in one browser frame: the sidebar animates its width during viewport changes.
-  const { pet, pane, name, controls } = await header.evaluate((el, botId) => ({
+  const { pet, pane, identity, controls, rem } = await header.evaluate((el, botId) => ({
     pet: el.querySelector(`[data-bot-avatar="${botId}"]`)!.getBoundingClientRect().toJSON(),
     pane: el.getBoundingClientRect().toJSON(),
-    name: el.querySelector("h1")!.getBoundingClientRect().toJSON(),
+    identity: el.querySelector("h1")!.parentElement!.getBoundingClientRect().toJSON(),
+    rem: parseFloat(getComputedStyle(document.documentElement).fontSize),
     controls: Array.from(el.querySelectorAll("button, a")).filter(control => control.getClientRects().length).map(control => ({
       box: control.getBoundingClientRect().toJSON(), label: control.getAttribute("aria-label"),
     })),
   }), id);
-  expect(Math.abs(pet.x + pet.width / 2 - (pane.x + pane.width / 2))).toBeLessThan(1);
-  expect(pet.width).toBeCloseTo(pane.width >= 576 ? 84 : 64);
-  // A normal desktop pane puts the pet at the top, alongside the controls.
-  if (pane.width >= 800) expect(pet.y - pane.y).toBeCloseTo(8);
-  // Narrow panes stack controls above the pet; allow the 44px details touch target.
-  expect(pane.height).toBeLessThan(200);
-  expect(name.y).toBeGreaterThanOrEqual(pet.y + pet.height);
+  const compact = pane.width < 36 * rem;
+  const wide = pane.width >= 50 * rem;
+  const center = pane.x + pane.width / 2;
+  expect(pet.width).toBeCloseTo(compact ? 36 : 84);
+  expect(pet.height).toBeCloseTo(pet.width);
+  if (compact) {
+    // The avatar and identity are centered together in one row.
+    expect(identity.left).toBeGreaterThan(pet.right);
+    expect(Math.abs((pet.left + identity.right) / 2 - center)).toBeLessThan(1);
+    expect(Math.abs((pet.top + pet.bottom - identity.top - identity.bottom) / 2)).toBeLessThan(1);
+  } else {
+    expect(Math.abs(pet.x + pet.width / 2 - center)).toBeLessThan(1);
+    expect(Math.abs(identity.x + identity.width / 2 - center)).toBeLessThan(1);
+    expect(identity.top).toBeGreaterThanOrEqual(pet.bottom);
+  }
+  if (wide) expect(pet.y - pane.y).toBeCloseTo(rem / 2);
+  expect(pane.height).toBeLessThan(compact ? 160 : 200);
   for (const control of await header.locator("button:visible, a:visible").all()) {
     await expect(control).toBeInViewport();
   }
   for (const { box, label } of controls) {
-    for (const content of [pet, name]) {
+    if (!wide) expect(box.bottom).toBeLessThanOrEqual(Math.min(pet.top, identity.top));
+    for (const content of [pet, identity]) {
       const overlap = Math.min(box.x + box.width, content.x + content.width) - Math.max(box.x, content.x) > 1 && Math.min(box.y + box.height, content.y + content.height) - Math.max(box.y, content.y) > 1;
       expect(overlap, `Control ${label} overlaps bot identity`).toBe(false);
     }
@@ -85,6 +99,7 @@ async function geometry(page: Page, id = bot) {
   await expect(page.getByLabel("Message", { exact: true })).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await expect(page.getByText(/^Home chat · Return here/)).toHaveCount(0);
+  return { wide };
 }
 
 test("centered in the pane across themes, sidebars, viewport widths and empty chats", async ({ page }, info) => {
@@ -98,10 +113,12 @@ test("centered in the pane across themes, sidebars, viewport widths and empty ch
     await detailsToggle(page).click();
     await geometry(page);
     await page.getByRole("button", { name: "Close sidebar", exact: true }).click();
-    await expect.poll(async () => (await page.locator("main").boundingBox())?.x).toBe(52);
+    const rail = page.getByRole("navigation", { name: "Collapsed sidebar" });
+    await expect(rail).toHaveCSS("width", "72px");
+    await expect.poll(async () => (await page.getByRole("main").boundingBox())?.x).toBe(72);
     await geometry(page);
     await page.screenshot({ path: info.outputPath(`desktop-collapsed-${theme}.png`) });
-    await page.getByRole("button", { name: "Open sidebar", exact: true }).click();
+    await rail.getByRole("button", { name: "Open sidebar", exact: true }).click();
     await detailsToggle(page).click();
     for (const width of [1024, 900, 768, 390, 320]) {
       await page.setViewportSize({ width, height: width < 400 ? 568 : 900 });
@@ -176,10 +193,10 @@ test("actions, keyboard access, activity and home history retain their behavior"
   await send(page, '[tool:fetch_url {"url":"https://example.com/header"}]');
   await expect(page.getByRole("button", { name: "Allow once" })).toBeVisible();
   await expect(avatar(page)).toHaveAttribute("data-activity", "approval");
-  await expect(page.locator("header")).toContainText("Needs your approval");
+  await expect(chatHeader(page)).toContainText("Needs your approval");
   await page.getByRole("button", { name: "Deny", exact: true }).click();
   await expect(avatar(page)).toHaveAttribute("data-activity", "idle", { timeout: 30_000 });
-  // A saved workspace tool result exposes the existing workspace action without running a sandbox.
+  // Check the details control with a saved workspace tool result, without running a sandbox.
   const cid = new URL(side).pathname.split("/").at(-1);
   const leaf = (await pool.query("SELECT current_leaf_id FROM conversations WHERE id=$1", [cid])).rows[0].current_leaf_id;
   await pool.query("INSERT INTO messages(id,conversation_id,parent_id,role,parts) VALUES ('headerWorkspace',$1,$2,'assistant',$3)", [cid, leaf, JSON.stringify([{ type: "tool-workspace_list", toolCallId: "header-tool", state: "output-available", input: {}, output: { files: [] } }])]);
@@ -190,7 +207,7 @@ test("actions, keyboard access, activity and home history retain their behavior"
     await page.setViewportSize({ width, height: width < 400 ? 568 : 900 });
     await geometry(page);
   }
-  await page.getByRole("button", { name: "Hermes's workspace", exact: true }).click();
+  await detailsToggle(page).click();
   await expect(page.getByRole("dialog", { name: "Hermes activity" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog", { name: "Hermes activity" })).toHaveCount(0);
@@ -272,7 +289,7 @@ test("bot details support mobile dismissal, touch targets and safe focus on layo
     const dialog = page.getByRole("dialog", { name: "Hermes activity" });
     await expect(dialog).toBeVisible();
     // The background is inert while the dialog is open; inspect its persistent control directly.
-    const headerToggle = page.locator("main header button[aria-controls]");
+    const headerToggle = chatHeader(page).locator('button[aria-label="Hide bot details"]');
     await expect(headerToggle).toHaveAttribute("aria-expanded", "true");
     expect(await headerToggle.evaluate(el => !!document.getElementById(el.getAttribute("aria-controls")!)?.closest('[role="dialog"]'))).toBe(true);
     const close = dialog.getByRole("button", { name: "Hide bot details" });
@@ -332,45 +349,47 @@ test("bot details support mobile dismissal, touch targets and safe focus on layo
   await expect(composer).toHaveValue(draft);
 });
 
-test("long transcripts scroll beneath the header without losing first messages or hit targets", async ({ page }) => {
+test("long transcripts keep first messages and hit targets accessible in both header layouts", async ({ page }) => {
   for (const theme of ["dark", "light"]) {
     await page.evaluate(theme => localStorage.setItem("theme", theme), theme);
-    for (const width of [1360, 1920, 390, 320]) {
+    for (const width of [1360, 1920, 1024, 390, 320]) {
       await page.setViewportSize({ width, height: width < 400 ? 844 : 900 });
       await page.goto("/c/headerScroll");
       await expect(page.locator("html")).toHaveClass(new RegExp(theme));
       const first = page.getByText("Keep the first message clear of the header.", { exact: true });
       const scroll = page.locator("main .overflow-y-auto").filter({ has: first });
-      const header = page.locator("main header");
+      const header = chatHeader(page);
       await expect(first).toBeAttached({ timeout: 30_000 });
       await scroll.evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); });
-      await geometry(page);
+      const { wide } = await geometry(page);
       const headerBox = (await header.boundingBox())!;
-      expect((await scroll.boundingBox())!.y).toBeCloseTo(headerBox.y);
-      expect((await first.boundingBox())!.y).toBeGreaterThan(headerBox.y + headerBox.height);
+      const headerBottom = headerBox.y + headerBox.height;
+      expect((await scroll.boundingBox())!.y).toBeCloseTo(wide ? headerBox.y : headerBottom);
+      expect((await first.boundingBox())!.y).toBeGreaterThan(headerBottom);
       await expect(first).toBeInViewport();
 
-      // Place a real message link inside the fade, away from the solid identity.
+      // Hit-test inside the desktop fade or just below the separate header on narrow panes.
       const link = page.getByRole("link", { name: "Read these notes", exact: true });
       const linkBox = (await link.boundingBox())!;
-      await scroll.evaluate((el, top) => { el.scrollTop = top; el.dispatchEvent(new Event("scroll")); }, linkBox.y - headerBox.y - headerBox.height + 30);
-      await expect.poll(async () => (await link.boundingBox())!.y).toBeLessThan(headerBox.y + headerBox.height);
+      const targetY = headerBottom + (wide ? -30 : 12);
+      await scroll.evaluate((el, delta) => { el.scrollTop += delta; el.dispatchEvent(new Event("scroll")); }, linkBox.y - targetY);
+      await expect.poll(async () => Math.abs((await link.boundingBox())!.y - targetY)).toBeLessThan(1);
       expect(await link.evaluate(el => {
         const box = el.getBoundingClientRect();
         return el.contains(document.elementFromPoint(box.x + 3, box.y + box.height / 2));
       })).toBe(true);
-      const fadedBox = (await link.boundingBox())!;
+      const hitBox = (await link.boundingBox())!;
       const beforeWheel = await scroll.evaluate(el => el.scrollTop);
-      await page.mouse.move(fadedBox.x + 3, fadedBox.y + fadedBox.height / 2);
+      await page.mouse.move(hitBox.x + 3, hitBox.y + hitBox.height / 2);
       await page.mouse.wheel(0, 240);
       await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBeGreaterThan(beforeWheel);
       expect((await header.boundingBox())!.y).toBe(headerBox.y);
       expect((await header.boundingBox())!.height).toBe(headerBox.height);
 
-      // Focus must bring a previously scrolled-out link below the overlay.
+      // Focus must bring a previously scrolled-out link below the header.
       await link.focus();
       await expect(link).toBeFocused();
-      expect((await link.boundingBox())!.y).toBeGreaterThanOrEqual(headerBox.y + headerBox.height);
+      expect((await link.boundingBox())!.y).toBeGreaterThanOrEqual(headerBottom);
       for (const control of await header.locator("button:visible, a:visible").all()) {
         expect(await control.evaluate(el => {
           const box = el.getBoundingClientRect();
@@ -398,17 +417,19 @@ test("long transcripts scroll beneath the header without losing first messages o
 test("short chats retain their spacing while the pane and text size change", async ({ page }) => {
   const first = page.getByText("Help me plan a focused morning.", { exact: true });
   const scroll = page.locator("main .overflow-y-auto").filter({ has: first });
-  for (const width of [1360, 1920, 390]) {
+  // At 1200px with an expanded sidebar, enlarging the font crosses the 50rem overlay threshold.
+  for (const width of [1360, 1920, 1200, 390]) {
     await page.setViewportSize({ width, height: 900 });
     for (const fontSize of [16, 20]) {
       await page.locator("html").evaluate((el, size) => { el.style.fontSize = `${size}px`; }, fontSize);
       await expect.poll(async () => {
-        const header = (await page.locator("main header").boundingBox())!;
+        const header = (await chatHeader(page).boundingBox())!;
         return (await first.boundingBox())!.y - header.y - header.height;
       }).toBeGreaterThan(0);
       await expect(first).toBeInViewport();
       expect(await scroll.evaluate(el => el.scrollTop)).toBe(0);
-      expect((await scroll.boundingBox())!.y).toBe(0);
+      const header = (await chatHeader(page).boundingBox())!;
+      expect((await scroll.boundingBox())!.y).toBeCloseTo(header.width >= 50 * fontSize ? header.y : header.y + header.height);
       await expect(page.getByLabel("Message", { exact: true })).toBeInViewport();
     }
   }

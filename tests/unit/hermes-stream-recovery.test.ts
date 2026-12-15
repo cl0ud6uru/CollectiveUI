@@ -67,6 +67,46 @@ describe('Hermes Runs stream recovery', () => {
     expect(result.text).toBe('Status result');
     expect(result.text).not.toContain('duplicate');
   });
+  it('completes a partially streamed answer from the authoritative status', async () => {
+    const f = fixture([() => events([frame({ event: 'message.delta', delta: 'The first' })], true)],
+      { status: 'completed', output: 'The first and second steps.', usage: {} });
+    expect((await run(f.fetcher)).text).toBe('The first and second steps.');
+  });
+
+  it.each(['signal', 'reader'])('closes idle SSE on %s cancellation even when remote stop fails', async how => {
+    let reading!: () => void;
+    const idle = new Promise<void>(resolve => { reading = resolve; });
+    let openedSignal: AbortSignal | null | undefined;
+    let stops = 0;
+    const f = fixture([]);
+    const fetcher = (async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith('/events')) {
+        openedSignal = init.signal;
+        return new Response(new ReadableStream({
+          pull(controller) {
+            reading();
+            return new Promise<void>(resolve => init.signal!.addEventListener('abort', () => {
+              controller.close();
+              resolve();
+            }, { once: true }));
+          },
+        }));
+      }
+      if (url.endsWith('/stop')) { stops++; return Response.json({}, { status: 503 }); }
+      return f.fetcher(url, init);
+    }) as typeof fetch;
+    const abort = new AbortController();
+    const { stream } = await model(fetcher).doStream({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }], abortSignal: abort.signal });
+    await idle;
+    if (how === 'reader') await stream.cancel();
+    else {
+      abort.abort();
+      await stream.pipeTo(new WritableStream());
+    }
+    expect(openedSignal?.aborted).toBe(true);
+    expect(stops).toBe(1);
+  });
+
   it('bounds cursor reconnect attempts before status fallback', async () => {
     const f = fixture([() => events([frame({ event: 'reasoning.available', text: 'Synthetic' }, 0)], true)]);
     expect((await run(f.fetcher)).text).toBe('Status result');

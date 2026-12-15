@@ -1,3 +1,4 @@
+import { saveToolSettings } from "@/app/admin/actions";
 import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -38,6 +39,24 @@ run("admin app actions (integration)", () => {
     await db.delete(auditLog).where(eq(auditLog.actorId, adminId));
     await db.delete(users).where(eq(users.id, adminId));
     await pool.end();
+  });
+
+  it("requires a new provider credential when replacing retired Bing search", async () => {
+    const { getSetting, setSetting, webSearchApiKey } = await import("@/lib/settings");
+    const { encrypt, AAD } = await import("@/lib/crypto");
+    const current = await getSetting("tools");
+    try {
+      await setSetting("tools", { ...current, webSearch: { provider: "bing", apiKeyEnc: encrypt("old-bing", AAD.webSearchKey) } });
+      await expect(saveToolSettings({ ...current, webSearch: { provider: "bing" } })).rejects.toThrow();
+      await expect(saveToolSettings({ ...current, webSearch: { provider: "brave" } })).rejects.toThrow("Brave Search API key");
+      await saveToolSettings({ ...current, webSearch: { provider: "brave", apiKey: "new-brave" } });
+      await saveToolSettings({ ...current, webSearch: { provider: "brave" } });
+      expect(webSearchApiKey(await getSetting("tools"))).toBe("new-brave");
+      await saveToolSettings({ ...current, webSearch: { provider: "none" } });
+      expect((await getSetting("tools")).webSearch.apiKeyEnc).toBeUndefined();
+    } finally {
+      await setSetting("tools", current);
+    }
   });
 
   const base = { supportsVision: false, supportsTools: true, isPublic: true, enabled: true, sortOrder: 99, groupIds: [] };

@@ -206,7 +206,7 @@ describe('unified ChatGPT account', () => {
   it('serializes concurrent refreshes with the issued client ID and keeps stock Codex account binding stable', async () => {
     fixture.identity = { ...fixture.identity, expiresAt: new Date(Date.now() + 1000) };
     await importOwnProfile();
-    fixture.refresh.mockImplementation(async (refresh: string, clientId: string, _fetch: typeof fetch, subject?: string) => {
+    fixture.refresh.mockImplementation(async (refresh: string) => {
       expect(refresh).toBe('synthetic-refresh-token');
       return { ok: true, tokens: { accessToken: 'refreshed-access-token', refreshToken: 'rotated-refresh-token', expiresIn: 3600 } };
     });

@@ -6,8 +6,9 @@ export type CopiedReplyTarget = { source: PortalUIMessage; copy: PortalUIMessage
 /** Only earlier messages in the copied branch can remain reply targets. */
 export function copiedMessageMetadata(metadata: Record<string, unknown> | null, targets: ReadonlyMap<string, CopiedReplyTarget>) {
   if (!metadata) return metadata;
-  const { replayKey: _replayKey, replyTo: raw, ...safe } = metadata;
+  const { replayKey: _replayKey, groupReplyAttempt: _attempt, replyTo: raw, ...safe } = metadata;
   void _replayKey;
+  void _attempt;
   if (!raw || typeof raw !== "object" || !("messageId" in raw) || typeof raw.messageId !== "string") return safe;
   const target = targets.get(raw.messageId);
   if (!target) return safe;

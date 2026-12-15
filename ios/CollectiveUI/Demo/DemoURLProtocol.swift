@@ -5,7 +5,7 @@ import CollectiveKit
 /// A response from the in-memory demo server.
 enum DemoResponse {
     case immediate(status: Int, contentType: String?, body: Data)
-    case stream([DemoStreamEvent])
+    case stream([DemoStreamEvent], finishAfterEvents: Bool = true)
 }
 
 /// One piece of a streamed (SSE) body, sent `delay` seconds after the previous one.
@@ -51,7 +51,7 @@ final class DemoDelivery: @unchecked Sendable {
         target.emit(data, finish: finish)
     }
 
-    func schedule(_ events: [DemoStreamEvent], startingAt index: Int = 0) {
+    func schedule(_ events: [DemoStreamEvent], startingAt index: Int = 0, finishAfterEvents: Bool = true) {
         guard !isCancelled, events.indices.contains(index) else { return }
         let event = events[index]
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + event.delay) { [weak self] in
@@ -59,8 +59,8 @@ final class DemoDelivery: @unchecked Sendable {
             CFRunLoopPerformBlock(self.runLoop, CFRunLoopMode.defaultMode.rawValue, {
                 // Schedule the next event only after this callback has reached the
                 // loading thread. Concurrent timers can otherwise reorder chunks.
-                self.deliver(Data(event.payload.utf8), finish: index == events.count - 1, record: event.record)
-                self.schedule(events, startingAt: index + 1)
+                self.deliver(Data(event.payload.utf8), finish: finishAfterEvents && index == events.count - 1, record: event.record)
+                self.schedule(events, startingAt: index + 1, finishAfterEvents: finishAfterEvents)
             })
             CFRunLoopWakeUp(self.runLoop)
         }
@@ -98,7 +98,7 @@ final class DemoURLProtocol: URLProtocol {
                 client?.urlProtocol(self, didLoad: body)
             }
             client?.urlProtocolDidFinishLoading(self)
-        case .stream(let events):
+        case .stream(let events, let finishAfterEvents):
             let headers = [
                 "Content-Type": "text/event-stream",
                 "Cache-Control": "no-cache",
@@ -106,7 +106,7 @@ final class DemoURLProtocol: URLProtocol {
             if let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) {
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             }
-            schedule(events)
+            schedule(events, finishAfterEvents: finishAfterEvents)
         }
     }
 
@@ -124,16 +124,16 @@ final class DemoURLProtocol: URLProtocol {
         }
     }
 
-    private func schedule(_ events: [DemoStreamEvent]) {
+    private func schedule(_ events: [DemoStreamEvent], finishAfterEvents: Bool) {
         guard !events.isEmpty else {
-            client?.urlProtocolDidFinishLoading(self)
+            if finishAfterEvents { client?.urlProtocolDidFinishLoading(self) }
             return
         }
         // URLProtocol clients expect callbacks on the thread that started loading, so each chunk is
         // handed back to that thread's run loop after its delay.
         let delivery = DemoDelivery(target: self, runLoop: CFRunLoopGetCurrent())
         self.delivery = delivery
-        delivery.schedule(events)
+        delivery.schedule(events, finishAfterEvents: finishAfterEvents)
     }
 }
 #endif

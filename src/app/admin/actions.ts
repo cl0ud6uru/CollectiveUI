@@ -517,7 +517,7 @@ export async function saveToolSettings(value: Omit<ToolSettings, "webSearch"> & 
       disabledTools: z.array(z.string()),
       enforcedApproval: z.array(z.string()),
       fetchAllowlist: z.array(z.string().trim().toLowerCase()).transform((l) => l.filter(Boolean)),
-      webSearch: z.object({ provider: z.enum(["none", "searxng", "brave", "bing"]), url: z.string().optional(), apiKey: z.string().optional() }),
+      webSearch: z.object({ provider: z.enum(["none", "searxng", "brave"]), url: z.string().optional(), apiKey: z.string().optional() }),
       nativeSearch: nativeSearchSettingsSchema.optional(),
       learningEnabled: z.boolean().optional(),
       learningRequireApproval: z.boolean().optional(),
@@ -539,6 +539,12 @@ export async function saveToolSettings(value: Omit<ToolSettings, "webSearch"> & 
     const [app] = await db.select().from(aiApps).where(eq(aiApps.id, v.embeddingAppId));
     if (!app || !isEligibleEmbeddingApp(app)) throw new HttpError(400, "That connection can't provide embeddings.");
   }
+  let braveKey: string | undefined;
+  if (v.webSearch.provider === "brave") {
+    if (v.webSearch.apiKey) braveKey = encrypt(v.webSearch.apiKey, AAD.webSearchKey);
+    else if (current.webSearch.provider === "brave") braveKey = current.webSearch.apiKeyEnc;
+    if (!braveKey) throw new HttpError(400, "Enter a Brave Search API key to enable this provider.");
+  }
   const next: ToolSettings = {
     ...v,
     nativeSearch: v.nativeSearch ?? current.nativeSearch ?? NATIVE_SEARCH_DEFAULTS,
@@ -551,7 +557,7 @@ export async function saveToolSettings(value: Omit<ToolSettings, "webSearch"> & 
     webSearch: {
       provider: v.webSearch.provider,
       url: v.webSearch.url || undefined,
-      apiKeyEnc: v.webSearch.apiKey ? encrypt(v.webSearch.apiKey, AAD.webSearchKey) : current.webSearch.apiKeyEnc,
+      apiKeyEnc: braveKey,
     },
   };
   await setSetting("tools", next);

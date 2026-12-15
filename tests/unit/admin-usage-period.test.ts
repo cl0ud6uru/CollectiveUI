@@ -32,7 +32,8 @@ beforeAll(async () => {
 beforeEach(async () => {
   fixture.admin.mockReset().mockResolvedValue({ isAdmin: true });
   // PostgreSQL now() stays fixed inside this transaction, including the exact cutoff.
-  await fixture.client!.exec("BEGIN");
+  // Expected calendar dates are ISO UTC dates, regardless of the host timezone.
+  await fixture.client!.exec("BEGIN; SET LOCAL TIME ZONE 'UTC'");
   const result = await fixture.client!.query<{ now: Date }>("select now() as now");
   now = new Date(result.rows[0].now).getTime();
   await db.insert(schema.users).values({ id: "fixture", upn: "fixture@fixture.invalid", name: "Fixture", authSource: "ldap" });
@@ -88,6 +89,16 @@ describe("admin Usage period on isolated SQL", () => {
     expect(rows.map(row => row.day)).toEqual([ago(29).toISOString().slice(0, 10), ago(29).toISOString().slice(0, 10)]);
     // The old 90-day range includes the excluded cutoff, 31-day and 89-day rows.
     expect((await usageExportRows(90)).reduce((sum, row) => sum + Number(row.replies), 0)).toBe(4);
+  });
+
+  it("includes the first partial calendar day in the daily breakdown", async () => {
+    // Put a reply halfway between the rolling cutoff and the following midnight.
+    await fixture.client!.exec(`UPDATE messages SET created_at = now() - interval '30 days'
+      + (date_trunc('day', now()) + interval '1 day' - now()) / 2 WHERE id = 'reply-31'`);
+    const { daily, totals } = await usageSummary();
+    expect(daily[0]).toMatchObject({ day: ago(30).toISOString().slice(0, 10), messages: 1 });
+    expect(daily.reduce((sum, row) => sum + Number(row.tokens), 0))
+      .toBe(Number(totals.input_tokens) + Number(totals.output_tokens));
   });
 
   it("labels the rendered download and downloaded filename with the range actually exported", async () => {

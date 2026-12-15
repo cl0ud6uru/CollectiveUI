@@ -399,13 +399,15 @@ public struct InboxItem: Decodable, Hashable, Sendable, Identifiable {
 
 public struct InboxResponse: Decodable, Hashable, Sendable {
     public var items: [InboxItem]
+    public var unreadCount: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case items
+        case items, unreadCount
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        unreadCount = c.lenient(Int.self, .unreadCount)
         items = c.lenient([InboxItem].self, .items) ?? []
     }
 }
@@ -440,7 +442,8 @@ public struct SearchResponse: Decodable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        results = c.lenient([SearchResult].self, .results) ?? []
+        // Surface missing or malformed results as a retryable search failure.
+        results = try c.decode([SearchResult].self, forKey: .results)
     }
 }
 

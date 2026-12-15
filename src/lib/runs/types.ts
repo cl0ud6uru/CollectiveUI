@@ -41,6 +41,8 @@ export type EventDraft = { kind: "chunk"; chunk: UIMessageChunk; transient?: boo
 export type ResumeState = {
   /** Only server-verified identifiers; the result is loaded privately for this model turn. */
   appAction?: { instanceId: string; actionId: string; sessionVersion: number };
+  /** Earliest time another sweeper may retry settling this expired approval. */
+  approvalExpiryRetryAt?: number;
   /** Native continuation budget and the exact durable assignments this segment awaits. */
   native?: { deadlineAt: number; sessionVersion: number; stepsUsed: number; maxSteps: number; taskIds: string[]; background?: boolean };
   /**

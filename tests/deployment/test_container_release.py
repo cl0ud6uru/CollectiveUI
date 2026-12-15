@@ -122,6 +122,24 @@ class MissingManifestTests(unittest.TestCase):
 
 
 class EventTrustTests(unittest.TestCase):
+    def test_release_concurrency_is_per_publish_target(self):
+        workflow = (REPOSITORY_ROOT / ".github/workflows/docker-release.yml").read_text()
+        concurrency = workflow.split("\nconcurrency:\n", 1)[1].split("\n\n", 1)[0]
+        template = next(line.strip()[len("group: "):] for line in concurrency.splitlines()
+                        if line.strip().startswith("group: "))
+
+        def group(ref, event):
+            # Missing GitHub context properties interpolate as empty strings.
+            key = template.replace("${{ github.ref }}", ref).replace("${{ github.event.after }}", event.get("after", ""))
+            self.assertNotIn("${{", key)
+            return key.casefold()
+
+        pushes = [group("refs/heads/main", {"after": sha}) for sha in (REVISION, "b" * 40)]
+        releases = [group(f"refs/tags/{tag}", {"release": {"tag_name": tag}}) for tag in ("v1.2.0", "v1.2.1")]
+        self.assertEqual(len(set(pushes + releases)), 4)
+        self.assertEqual(group("refs/pull/10/merge", {"pull_request": {"head": {"sha": REVISION}}}),
+                         group("refs/pull/10/merge", {"pull_request": {"head": {"sha": "b" * 40}}}))
+
     def test_pull_request_is_test_only(self):
         result = release.validate_event(
             event_name="pull_request",

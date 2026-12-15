@@ -21,6 +21,7 @@ import { enqueueRun } from "@/lib/jobs";
 import { nativeErrorText } from "@/lib/llm/native-errors";
 import { decideFinal, finalErrorText } from "./decide";
 import { RunEventWriter } from "./events";
+import { nativeContinuationExhausted, NATIVE_BUDGET_EXHAUSTED } from "./native-budget";
 import { afterRunTransition } from "./hooks";
 import { loadHermesRunContext } from "./hermes-context";
 import { hermesAdmissionRecorder } from "./hermes-admission";
@@ -167,9 +168,13 @@ async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortContro
   const persist = async (input: PersistTurnInput, end: { error?: string }) => { pendingPersist = { input, end }; };
   const saveTurn = async (input: PersistTurnInput, end: { error?: string }) => {
     const abort = ac.signal.aborted ? abortKindOf(ac.signal.reason) : undefined;
-    const status = decideFinal({ abort, error: end.error, pendingApproval: hasPendingApproval(input.responseMessage), pendingTasks: !!turn.native?.taskIds.length });
+    const pendingApproval = hasPendingApproval(input.responseMessage);
+    // An exhausted native turn cannot present an answerable approval or send an approval notification.
+    const expired = pendingApproval && turn.native && nativeContinuationExhausted({ native: turn.native });
+    const turnError = end.error ?? (expired ? NATIVE_BUDGET_EXHAUSTED : undefined);
+    const status = decideFinal({ abort, error: turnError, pendingApproval, pendingTasks: !!turn.native?.taskIds.length });
     if (!status) return; // lease lost: whoever holds the run now saves it
-    const error = finalErrorText({ abort, error: end.error, timeoutMs: cfg.timeoutMs });
+    const error = finalErrorText({ abort, error: turnError, timeoutMs: cfg.timeoutMs });
     const { message } = closeOpenParts(input.responseMessage, status, { endNote: endNoteFor(status, error), stoppedText: STOPPED_MID_RUN });
     const closed: PersistTurnInput = { ...input, responseMessage: message };
     const fenced = await withRunFence(run.id, holder, (tx) => saveAssistantMessage(closed, tx, { leafOnlyFrom }));

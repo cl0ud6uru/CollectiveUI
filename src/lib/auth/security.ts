@@ -13,7 +13,7 @@ import { syncUserOnSignIn } from "./groups";
 import { allowFactorAttempt, allowPasswordAttempt } from "./throttle";
 import { hasLocalFactors } from "./factor-state";
 import { hashPassword, validateNewPassword, verifyPassword } from "./password";
-import { checkTotp, createRecoveryCodes, createTotp, recoveryHash, securityConfig, SecurityError } from "./factors";
+import { checkTotp, createRecoveryCodes, createTotp, recoveryHash, rewrapTotp, securityConfig, SecurityError } from "./factors";
 import { teamBotsEnabled } from "@/lib/hermes-team/policy";
 
 export type SecurityActor = { id: string; sessionVersion: number; sessionId: string };
@@ -343,7 +343,7 @@ export async function finishTotp(actor: SecurityActor, token: string, code: stri
     if (p.totpSecretEnc) fail();
     const step = await checkTotp(flow.data.totpEnc, actor.id, code);
     const wasProtected = await hasLocalFactors(actor.id, tx);
-    await tx.update(localSecurity).set({ totpSecretEnc: flow.data.totpEnc, totpLastStep: step }).where(eq(localSecurity.userId, actor.id));
+    await tx.update(localSecurity).set({ totpSecretEnc: rewrapTotp(flow.data.totpEnc, actor.id) ?? flow.data.totpEnc, totpLastStep: step }).where(eq(localSecurity.userId, actor.id));
     const codes = wasProtected ? undefined : await recoveryCodes(tx, actor.id);
     await changed(tx, actor.id, "totp_enabled");
     return { codes, signOut: true };
@@ -355,7 +355,14 @@ export async function manageSecurity(actor: SecurityActor, op: string, proof: st
   const grant = await takeReauth(actor, op, proof);
   if ((op === "disable" || op === "remove-passkey") && grant.data.passwordVerified !== "true") fail();
   let passwordHash: string | undefined;
-  if (op === "password") { validateNewPassword(value); passwordHash = await hashPassword(value); }
+  if (op === "password") {
+    validateNewPassword(value);
+    // Perform both slow hashes outside the account lock. The locked session version fences a concurrent reset.
+    const [credential] = await db.select({ hash: localCredentials.passwordHash }).from(localCredentials)
+      .where(eq(localCredentials.userId, actor.id));
+    if (!credential || await verifyPassword(value, credential.hash)) fail();
+    passwordHash = await hashPassword(value);
+  }
   return locked(actor, async (tx, { user }) => {
     ldapOperation(user, op);
     const protectedAccount = await hasLocalFactors(actor.id, tx);

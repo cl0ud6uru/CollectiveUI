@@ -22,7 +22,7 @@ import type { EventFilter } from "@/lib/runs/replay";
 
 const usage = { inputTokens: { total: 3, noCache: 3, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 2, text: 2, reasoning: 0 } };
 
-export const finishPart = (reason: "stop" | "tool-calls"): LanguageModelV4StreamPart => ({
+export const finishPart = (reason: "stop" | "tool-calls" | "length"): LanguageModelV4StreamPart => ({
   type: "finish",
   finishReason: { unified: reason, raw: reason },
   usage,

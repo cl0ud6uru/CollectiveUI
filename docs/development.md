@@ -63,7 +63,7 @@ CI (`.github/workflows/ci.yml`) runs `npm run typecheck`, `npm run lint` and `np
 
 Integration suites use different disposable database names and opt-in flags. Select the appropriate files and follow their fixture instructions; running the entire integration project with one `DATABASE_URL` cannot satisfy mutually incompatible database guards. A green command with skipped cases is not evidence that those cases passed.
 
-`.github/workflows/core-integration-postgres.yml` runs provider round trips, model routing, executor lifecycle and web run transitions against a disposable PostgreSQL service and loopback mock models. Its report check requires all four suites and every collected case to pass without skips; it needs no model API keys.
+`.github/workflows/core-integration-postgres.yml` runs provider round trips, model routing, executor lifecycle, web run transitions, mixed-index knowledge search and admin settings against disposable PostgreSQL with pgvector and loopback mock models. The report check requires every selected suite and case to pass without skips.
 
 `test:sandbox` needs Docker and the workspace image (`npm run sandbox:image`). It runs under gVisor when Docker has `runsc`, and `SANDBOX_TEST_RUNTIME=runc` runs it under standard isolation. The workspace e2e test runs only when `SANDBOXD_URL` is set (start `npm run sandboxd:dev` first). The Hermes tests (`hermes-live`, and `tests/e2e/hermes.spec.ts` with `HERMES_E2E_URL`/`HERMES_E2E_PROFILE`/`HERMES_E2E_KEY`) need a Hermes gateway whose profile runs on the mock LLM (`model.provider: custom`, `base_url: http://127.0.0.1:4010/v1`), so scripted tool calls work; offline, `tests/unit/hermes-provider.test.ts` replays events recorded from a real gateway.
 

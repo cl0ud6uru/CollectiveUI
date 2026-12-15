@@ -1,3 +1,4 @@
+import { fitsVoiceTurn, saveBatches, VOICE_SAVE_BYTES, type VoiceBatch as Batch } from "./batches";
 import { newId } from "@/lib/ids";
 import { compactTranscript, orderedFragments, reactionContext, reactionEvidence, reactionIsFresh, REACTION_CONFIDENCE, REACTIONS, type Reaction, type VoiceFragment } from "./policy";
 import { voiceHistory, type VoiceHistoryMessage } from "./history";
@@ -20,7 +21,6 @@ type Options = {
   reaction: (reaction: Reaction, latencyMs: number, plan?: ReactionPlan, motionRevision?: number) => void;
   notice: (message: string) => void; approval: () => void;
 };
-type Batch = { conversationId: string; sessionId: string; batchId: string; fragments: VoiceFragment[]; delegate: boolean };
 type Delegation = { id: string; offset: number; at: number; generation: number };
 type PendingResult = { messageId: string; delegationId: string; generation: number; userRevision: number };
 const TRANSCRIPT_SETTLE_MS = 750;
@@ -37,6 +37,8 @@ export class VoiceBridge {
   private queue: Delegation[] = [];
   private task: Promise<void> | null = null;
   private savedBatch: Batch | null = null;
+  private transcriptSaves: Batch[] = [];
+  private flushing: Promise<void> | null = null;
   private savedDelegation: string | null = null;
   private pendingResult: PendingResult | null = null;
   private savedRequest: PendingResult | null = null;
@@ -48,7 +50,7 @@ export class VoiceBridge {
   private contextMessages = new Map<string, string>();
   private appends = new Set<string>();
   private finishing: Promise<void> | null = null;
-  get hasUnsaved() { return !!this.savedBatch || this.pending.length > 0; }
+  get hasUnsaved() { return !!this.savedBatch || this.transcriptSaves.length > 0 || this.pending.length > 0; }
   private timer: ReturnType<typeof setTimeout> | null = null;
   private reactionAbort: AbortController | null = null;
   private reactionDwell: ReturnType<typeof setTimeout> | null = null;
@@ -120,7 +122,7 @@ export class VoiceBridge {
 
   context(messages: readonly VoiceHistoryMessage[]) {
     // Backend progress/results have their own correlated lane; don't replay partial replies from a chat refresh.
-    if (this.task || this.pendingResult || this.savedBatch || this.queue.length) return;
+    if (this.task || this.pendingResult || this.savedBatch || this.transcriptSaves.length || this.queue.length) return;
     for (const message of voiceHistory(messages)) {
       if (this.contextMessages.get(message.id) === message.text) continue;
       this.contextMessages.set(message.id, message.text);
@@ -141,7 +143,7 @@ export class VoiceBridge {
   }
 
   private pump() {
-    if (this.task || this.savedBatch || this.pendingResult || !this.queue.length || this.stopped) return;
+    if (this.task || this.flushing || this.savedBatch || this.transcriptSaves.length || this.pendingResult || !this.queue.length || this.stopped) return;
     this.task = this.runNext().catch(error => {
       this.options.notice(error instanceof Error ? error.message : "Voice request failed.");
       if (!this.savedRequest || this.current(this.savedRequest)) this.append("session.commentary.append", "The connection to the bot needs attention. Check the chat before assuming this request completed.", this.pendingResult?.delegationId ?? this.savedDelegation);
@@ -150,7 +152,9 @@ export class VoiceBridge {
   }
 
   private async post(batch: Batch) {
-    const res = await (this.options.fetcher ?? fetch)("/api/voice/turn", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(batch), keepalive: !batch.delegate, signal: AbortSignal.timeout(15000) });
+    const bodyText = JSON.stringify(batch);
+    const keepalive = !batch.delegate && new TextEncoder().encode(bodyText).length <= VOICE_SAVE_BYTES;
+    const res = await (this.options.fetcher ?? fetch)("/api/voice/turn", { method: "POST", headers: { "content-type": "application/json" }, body: bodyText, keepalive, signal: AbortSignal.timeout(15000) });
     const body = await res.json();
     if (!res.ok) throw new Error(body.error || "Your speech could not be saved. Use Retry save before leaving this chat.");
     this.options.changed();
@@ -185,8 +189,18 @@ export class VoiceBridge {
     const ids = new Set(fragments.map(f => f.id));
     this.pending = this.pending.filter(f => !ids.has(f.id));
     const batch: Batch = { conversationId: this.options.conversationId, sessionId: this.options.sessionId, batchId: newId(), fragments: compactTranscript(fragments), delegate: true };
-    this.savedDelegation = request.id;
     this.admittedThrough = Math.max(this.admittedThrough, request.offset);
+    if (!fitsVoiceTurn(batch)) {
+      // Hermes receives only the newest user message. Sending the final piece of a
+      // larger request could execute an incomplete instruction.
+      this.transcriptSaves = saveBatches(batch);
+      const notice = "This spoken request is too long for one bot turn. No backend task was started. Your speech will be saved in the chat. Ask a shorter question to start a task.";
+      this.options.notice(notice);
+      this.append("session.commentary.append", notice, request.id);
+      await this.drainTranscriptSaves();
+      return;
+    }
+    this.savedDelegation = request.id;
     this.savedRequest = { messageId: "", delegationId: request.id, generation: request.generation, userRevision: this.userRevision };
     this.redirected = false;
     this.savedBatch = batch; // Retain the exact request on unknown outcomes; never generate a fresh identity for retries.
@@ -327,7 +341,22 @@ export class VoiceBridge {
     finally { clearTimeout(deadline); this.reactionAbort = null; if (revision !== this.revision) this.scheduleReaction(); }
   }
 
-  async flush() {
+  private async drainTranscriptSaves() {
+    while (this.transcriptSaves.length) {
+      await this.post(this.transcriptSaves[0]);
+      this.transcriptSaves.shift(); // Keep an unacknowledged chunk and its ID for Retry save.
+    }
+  }
+
+  flush() {
+    this.flushing ??= Promise.resolve().then(() => this.flushPending()).finally(() => {
+      this.flushing = null;
+      this.pump();
+    });
+    return this.flushing;
+  }
+
+  private async flushPending() {
     if (this.task) await this.task;
     if (this.savedBatch) {
       // A correction after an unknown HTTP outcome must not newly admit the old physical action.
@@ -347,12 +376,12 @@ export class VoiceBridge {
       this.task = this.waitForResult(pending).finally(() => { this.task = null; this.savedRequest = null; this.pump(); });
       await this.task;
     }
-    if (!this.stopped && this.queue.length) { this.pump(); return; }
-    if (!this.pending.length) { this.pump(); return; }
+    await this.drainTranscriptSaves();
+    if ((!this.stopped && this.queue.length) || !this.pending.length) return;
     const batch: Batch = { conversationId: this.options.conversationId, sessionId: this.options.sessionId, batchId: newId(), fragments: compactTranscript(this.pending), delegate: false };
-    this.pending = []; this.savedBatch = batch;
-    await this.post(batch); this.savedBatch = null;
-    this.pump();
+    this.transcriptSaves = saveBatches(batch);
+    this.pending = [];
+    await this.drainTranscriptSaves();
   }
 
   finish() {
@@ -363,7 +392,7 @@ export class VoiceBridge {
     if (this.timer) clearTimeout(this.timer);
     if (this.reactionDwell) clearTimeout(this.reactionDwell);
     this.reactionAbort?.abort(); this.wake?.();
-    this.finishing = (async () => { await this.task; await this.flush(); })();
+    this.finishing = (async () => { await this.task; await this.flushing; await this.flush(); })();
     return this.finishing;
   }
 

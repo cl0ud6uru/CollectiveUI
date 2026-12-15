@@ -75,21 +75,25 @@ export function ChatShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.isComposing) return;
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setSearchOpen(true);
       } else if (mod && e.shiftKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
+        setSearchOpen(false);
+        setMobileOpen(false);
         router.push("/");
       } else if (mod && e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        setSidebarOpen(!sidebarOpen);
+        if (window.matchMedia("(min-width: 48rem)").matches) setSidebarOpen(!sidebarOpen);
+        else setMobileOpen(!mobileOpen);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [router, setSearchOpen, setSidebarOpen, sidebarOpen]);
+  }, [mobileOpen, router, setMobileOpen, setSearchOpen, setSidebarOpen, sidebarOpen]);
 
   return (
     <div className="flex h-dvh w-full overflow-hidden">
@@ -108,7 +112,7 @@ export function ChatShell({ children }: { children: React.ReactNode }) {
         <div className="fixed inset-0 z-40 md:hidden" role="dialog" aria-modal="true" aria-label="Main navigation drawer">
           <div aria-hidden="true" className="absolute inset-0 bg-black/40" onClick={() => setMobileOpen(false)} />
           <div ref={mobileDrawer} tabIndex={-1} className="absolute inset-y-0 left-0 shadow-xl">
-            <Sidebar />
+            <Sidebar mobile />
           </div>
         </div>
       )}

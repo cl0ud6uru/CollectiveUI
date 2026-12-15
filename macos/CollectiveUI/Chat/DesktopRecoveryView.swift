@@ -36,14 +36,18 @@ struct DesktopRecoveryView: View {
             }
             if let error = model.commandError { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
             if let result = model.commandResult { DesktopCommandResultView(result: result, dismiss: model.dismissCommandResult) }
-            if model.needsMessageStatusCheck && !model.isStreaming {
+            if (model.needsMessageStatusCheck || model.hasUnansweredGroupPrompt) && !model.isStreaming {
                 Button(model.isCheckingMessageStatus ? "Checking…" : "Check Message Status") {
                     Task { await model.checkMessageStatus() }
                 }
                 .disabled(model.isCheckingMessageStatus).accessibilityIdentifier("chat.checkStatus")
             }
             if model.canRetryOriginalMessage {
-                Button("Retry Original Message", action: model.retryOriginalMessage).accessibilityIdentifier("chat.retryOriginal")
+                if model.hasUnansweredGroupPrompt {
+                    Text("Retrying the group reply could repeat an action a bot already took.")
+                        .font(.callout).foregroundStyle(PortalTheme.muted)
+                }
+                Button(model.retryOriginalMessageTitle, action: model.retryOriginalMessage).accessibilityIdentifier("chat.retryOriginal")
             }
             if model.hasDetachedReply {
                 Button("Reconnect to Reply", action: model.resume).accessibilityIdentifier("chat.reconnect")
@@ -53,7 +57,7 @@ struct DesktopRecoveryView: View {
         }
         .frame(maxWidth: DesktopLayout.transcriptWidth, alignment: .leading)
         .padding(.horizontal, DesktopLayout.pageInset)
-        .padding(.vertical, model.inlineError != nil || model.needsMessageStatusCheck || model.hasDetachedReply ||
+        .padding(.vertical, model.inlineError != nil || model.needsMessageStatusCheck || model.hasUnansweredGroupPrompt || model.hasDetachedReply ||
                  model.draftPersistenceMessage != nil || model.commandResult != nil || model.commandError != nil || !model.delegatedApprovals.isEmpty ||
                  model.delegateApprovalError != nil ? 12 : 0)
         .frame(maxWidth: .infinity)

@@ -223,11 +223,13 @@ describe("durable runs guards", () => {
   it("the chat route doesn't run turns, and the request's abort only reaches the in-request group turn", () => {
     const route = codeOf(read("src/app/api/chat/route.ts"));
     expect(route).not.toMatch(/\brunTurn\b|["']@\/lib\/agent\/run["']/);
-    const post = route.slice(route.indexOf("export async function POST"));
-    expect(post).not.toMatch(/\.signal\b/);
-    const uses = route.split("\n").filter((l) => /\.signal\b/.test(l));
-    expect(uses).toHaveLength(1);
-    expect(uses[0]).toMatch(/runGroupTurn\(.*abortSignal: req\.signal/);
+    const groupStart = route.indexOf("async function groupTurn");
+    const postStart = route.indexOf("export async function POST");
+    const group = route.slice(groupStart, postStart);
+    expect(route.slice(0, groupStart) + route.slice(postStart)).not.toMatch(/\.signal\b/);
+    expect(group).toMatch(/AbortSignal\.any\(\[req\.signal, AbortSignal\.timeout\(/);
+    expect(group).toMatch(/: req\.signal;/);
+    expect(group).toMatch(/runGroupTurn\(\{[^}]*\babortSignal\s*\}\)/);
   });
 
   it("the resume and stop endpoints authorize and hide other people's chats", () => {

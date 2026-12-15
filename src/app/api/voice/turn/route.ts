@@ -8,6 +8,7 @@ import { requirePrincipal, errorResponse } from "@/lib/session";
 import { CLIENT_ID_RE } from "@/lib/ids";
 import { partsToText } from "@/lib/chat/store";
 import { runOfMessage } from "@/lib/runs/state";
+import { VOICE_TURN_BYTES } from "@/lib/voice/batches";
 import { readBoundedJson } from "@/lib/voice/http";
 import { targetFor } from "@/lib/voice/target";
 import { commitVoiceBatch } from "@/lib/voice/turn";
@@ -23,7 +24,7 @@ export async function POST(req: Request) {
   try {
     const p = await requirePrincipal();
     assertMutationRequest(req);
-    const input = Batch.parse(await readBoundedJson(req));
+    const input = Batch.parse(await readBoundedJson(req, VOICE_TURN_BYTES));
     return Response.json(await commitVoiceBatch(p, input), { headers: { "cache-control": "no-store" } });
   } catch (error) { return errorResponse(error); }
 }

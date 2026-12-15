@@ -9,7 +9,7 @@ import { learnedPreferences } from "./learning/store";
 import { loadMessageRows, partsToText, pathTo } from "@/lib/chat/store";
 import { withNonTeamLearning } from '@/lib/hermes-team/learning';
 import { getSetting } from "@/lib/settings";
-import { hasUnapprovedMemoryWrite, memoryConsentRequired } from "./memory-consent";
+import { hasUnapprovedMemoryWrite, memoryConsentRequired, personalLearningPath } from "./memory-consent";
 
 export type MemoryRow = { id: string; content: string; pinned: boolean; botId: string | null };
 
@@ -82,67 +82,101 @@ export async function memoryEnabled(userId: string, q: DbOrTx = db) {
  * Runs in the worker a few minutes after the last message.
  */
 export async function extractMemoriesFromConversation(conversationId: string) {
+  let total = 0;
+  let through: number | undefined;
+  for (;;) {
+    const batch = await extractMemoryBatch(conversationId, through);
+    total += batch.added;
+    if (!batch.more) return total;
+    through = batch.through;
+  }
+}
+
+const MEMORY_TURNS_PER_BATCH = 10;
+const noMemoryWork = { added: 0, more: false, through: 0 };
+
+async function extractMemoryBatch(conversationId: string, through?: number) {
   let usage: UsageScope | undefined;
   try {
-    return await withNonTeamLearning(conversationId, 0, async q => {
-      const abortSignal = AbortSignal.timeout(60000);
+    return await withNonTeamLearning(conversationId, noMemoryWork, async q => {
+      // Only extraction jobs take this lock. A retry sees the previous job's committed checkpoint,
+      // while conversation turns remain free to arrive during model and embedding calls.
+      await q.execute(sql`select pg_advisory_xact_lock(hashtextextended('memory-extraction:' || ${conversationId}, 0))`);
       const [conv] = await q.select().from(conversations).where(eq(conversations.id, conversationId));
-      if (!conv || !(await memoryEnabled(conv.userId, q))) return 0;
+      if (!conv || !(await memoryEnabled(conv.userId, q))) return noMemoryWork;
       const rows = await loadMessageRows(conversationId, q);
       const mayExtract = async () => (await memoryEnabled(conv.userId, q)) && !(await memoryConsentRequired(conv.botId, q)) &&
         (await getSetting("tools", q)).learningRequireApproval !== true &&
         !hasUnapprovedMemoryWrite(await loadMessageRows(conversationId, q));
-      if (hasUnapprovedMemoryWrite(rows) || !(await mayExtract())) return 0;
-      const path = pathTo(rows, conv.currentLeafId);
+      if (hasUnapprovedMemoryWrite(rows) || !(await mayExtract())) return noMemoryWork;
+      const path = await personalLearningPath(conv, pathTo(rows, conv.currentLeafId), q);
       const since = conv.memoryProcessedAt?.getTime() ?? 0;
-      const fresh = path.filter((m) => m.createdAt.getTime() > since);
-      if (!fresh.some((m) => m.role === "user")) return 0;
+      const pending = path.map((message, index) => ({ message, index }))
+        .filter(({ message }) => message.role === "user" && message.createdAt.getTime() > since &&
+          (through === undefined || message.createdAt.getTime() <= through))
+        .sort((a, b) => a.message.createdAt.getTime() - b.message.createdAt.getTime());
+      if (!pending.length) return noMemoryWork;
+      // Bound this job to its original backlog. A later message gets its own debounced job.
+      const lastTimestamp = through ?? pending[pending.length - 1].message.createdAt.getTime();
+      const checkpoint = pending[Math.min(MEMORY_TURNS_PER_BATCH, pending.length) - 1].message.createdAt;
+      // Imported turns can share an exact timestamp. Commit the whole tie together so a retry cannot skip one.
+      const batch = pending.filter(({ message }) => message.createdAt <= checkpoint);
 
       let convApp: AiApp | undefined;
       if (conv.appId) [convApp] = await q.select().from(aiApps).where(eq(aiApps.id, conv.appId));
       const app = await utilityApp(convApp, q);
-      if (!app) return 0;
-
-      const existing = await selectMemories({ userId: conv.userId, botId: conv.botId, limit: 50 }, q);
-      const transcript = path
-        .slice(-20)
-        .map((m) => `${m.role.toUpperCase()}: ${partsToText(m.parts).slice(0, 2000)}`)
-        .join("\n\n");
+      if (!app) return noMemoryWork;
 
       const scope = usage = newUsageScope({}, q);
-      const generation = generateText({
-        model: (await resolveModel(app, { purpose: "memory", userId: conv.userId, botId: conv.botId, conversationId, usage: scope, q })).model,
-        output: Output.object({
-          schema: z.object({
-            memories: z
-              .array(z.object({ content: z.string(), shared: z.boolean() }))
-              .describe("New durable facts. Empty if nothing worth remembering."),
-          }),
-        }),
-        instructions: `You maintain long-term memory for an AI assistant at work. Extract durable, useful facts about the USER
-    (role, team, projects, preferences, recurring tasks, tools they use). Ignore one-off requests, secrets, passwords and
-    sensitive personal data. Do not repeat facts already known. Mark shared=true if the fact is useful to any assistant,
-    false if it only matters to this specific bot.
-
-    Already known:
-    ${existing.map((m) => `- ${m.content}`).join("\n") || "(nothing)"}`,
-        prompt: transcript,
-        abortSignal, maxRetries: 0,
-      });
-      const { output } = await generation.finally(async () => { await Promise.allSettled(scope.pending); });
-
-      // A delayed result cannot outlive a denial or consent change during generation.
-      if (!(await mayExtract())) return 0;
-
       let added = 0;
-      for (const m of output?.memories.slice(0, 5) ?? []) {
-        if (!m.content.trim()) continue;
-        const id = await addMemory(conv.userId, m.shared || !conv.botId ? null : conv.botId, m.content.trim(), conversationId, q, abortSignal, usage, mayExtract);
-        if (!id) break;
-        added++;
+      for (let offset = 0; offset < batch.length; offset += MEMORY_TURNS_PER_BATCH) {
+        if (offset && !(await mayExtract())) return { ...noMemoryWork, added };
+        const turns = batch.slice(offset, offset + MEMORY_TURNS_PER_BATCH).sort((a, b) => a.index - b.index);
+        const last = turns[turns.length - 1].index;
+        const end = last + (path[last + 1]?.role === "assistant" ? 2 : 1);
+        const start = Math.max(0, end - MEMORY_TURNS_PER_BATCH * 2);
+        // Retain recent context when it fits. Widely separated turns still get their text and first response.
+        const transcriptRows = turns[0].index >= start ? path.slice(start, end) : turns.flatMap(({ message, index }) =>
+          path[index + 1]?.role === "assistant" ? [message, path[index + 1]] : [message]);
+        const abortSignal = AbortSignal.timeout(60000);
+        const existing = await selectMemories({ userId: conv.userId, botId: conv.botId, limit: 50 }, q);
+        const transcript = transcriptRows
+          .map(m => `${m.role.toUpperCase()}: ${partsToText(m.parts).slice(0, 2000)}`)
+          .join("\n\n");
+        const generation = generateText({
+          model: (await resolveModel(app, { purpose: "memory", userId: conv.userId, botId: conv.botId, conversationId, usage: scope, q })).model,
+          output: Output.object({
+            schema: z.object({
+              memories: z
+                .array(z.object({ content: z.string(), shared: z.boolean() }))
+                .describe("New durable facts. Empty if nothing worth remembering."),
+            }),
+          }),
+          instructions: `You maintain long-term memory for an AI assistant at work. Extract durable, useful facts about the USER
+      (role, team, projects, preferences, recurring tasks, tools they use). Ignore one-off requests, secrets, passwords and
+      sensitive personal data. Do not repeat facts already known. Mark shared=true if the fact is useful to any assistant,
+      false if it only matters to this specific bot.
+
+      Already known:
+      ${existing.map((m) => `- ${m.content}`).join("\n") || "(nothing)"}`,
+          prompt: transcript,
+          abortSignal, maxRetries: 0,
+        });
+        const { output } = await generation.finally(async () => { await Promise.allSettled(scope.pending); });
+
+        // A delayed result cannot outlive a denial or consent change during generation.
+        if (!(await mayExtract())) return { ...noMemoryWork, added };
+
+        for (const m of output?.memories.slice(0, 5) ?? []) {
+          if (!m.content.trim()) continue;
+          const id = await addMemory(conv.userId, m.shared || !conv.botId ? null : conv.botId, m.content.trim(), conversationId, q, abortSignal, usage, mayExtract);
+          if (!id) return { ...noMemoryWork, added };
+          added++;
+        }
       }
-      await q.update(conversations).set({ memoryProcessedAt: new Date() }).where(eq(conversations.id, conversationId));
-      return added;
+      // The checkpoint counts user turns present in the prompt, even when a newer turn has already arrived.
+      await q.update(conversations).set({ memoryProcessedAt: checkpoint }).where(eq(conversations.id, conversationId));
+      return { added, more: batch.length < pending.length, through: lastTimestamp };
     });
   } catch (err) {
     await restoreUsageAfterRollback(usage);

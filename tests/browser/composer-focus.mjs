@@ -22,7 +22,7 @@ const initialRows=query.has('saved')?[
  {id:'answer',parentId:'question',createdAt:2,feedback:null,message:{id:'answer',role:'assistant',parts:[{type:'text',text:'Earlier answer'}]}}
 ]:[];
 window.commands=[];
-function LocalComposer(){return <Composer busy={false} commands={[]} onStop={()=>{}} onSend={(text,files)=>new Promise(resolve=>{window.commands.push({text,files});window.finishCommand=(accepted=false)=>resolve(accepted);})}/>;}
+function LocalComposer(){return <Composer busy={false} skills={[{slug:'notes',name:'Notes',description:'Summarize notes'}]} commands={[{value:'/new',group:'Commands',description:'Start a fresh chat'}]} onStop={()=>{}} onSend={(text,files)=>new Promise(resolve=>{window.commands.push({text,files});window.finishCommand=(accepted=false)=>resolve(accepted);})}/>;}
 createRoot(document.getElementById('root')).render(<React.StrictMode><Tooltip.Provider><button id="elsewhere">Other control</button><div id="blank">Nonfocusable area</div>{query.has('command')?<LocalComposer/>:<ShellProvider user={{id:'fixture',name:'Fixture',isAdmin:false,canCreateBots:false}} branding={{appName:'CollectiveUI',welcomeText:'Synthetic chat',logoEmoji:''}} bots={[]} apps={[target]} conversations={[]} folders={[]} inboxUnread={0}><Chat embedded conversationId="synthetic-focus-chat" isNew={!query.has('saved')} target={target} initialRows={initialRows} initialLeafId={initialRows.at(-1)?.id??null}/></ShellProvider>}</Tooltip.Provider></React.StrictMode>);
 `, resolveDir: root, loader: 'tsx' },
   bundle: true, outfile: path.join(dir, 'app.js'), write: false, jsx: 'automatic',
@@ -74,6 +74,15 @@ async function check(name, run) {
     if (url.origin !== origin) return route.abort();
     if (url.pathname === '/api/chat' && route.request().method() === 'POST') { requests.push(route); return; }
     if (url.pathname === '/api/chat/native-search') { searchRequests.push(route); if (searchRequests.length > 2 && holdSearch) return; return route.fulfill({ json: { mode: 'off', reason: 'Synthetic', maxCalls: 2 } }); }
+    if (url.pathname === '/api/chat/synthetic-focus-chat/stop') return route.fulfill({ json: { cancelled: 0, signalled: 1 } });
+    if (url.pathname === '/api/chat/synthetic-focus-chat') {
+      const prompt = requests.at(-1).request().postDataJSON().message;
+      const answer = { id: 'streamed-reply', role: 'assistant', parts: [{ type: 'text', text: 'Streaming response' }] };
+      return route.fulfill({ json: { resume: false, run: null, initialLeafId: answer.id, initialRows: [
+        { id: prompt.id, parentId: null, createdAt: 1, feedback: null, message: prompt },
+        { id: answer.id, parentId: prompt.id, createdAt: 2, feedback: null, message: answer },
+      ] } });
+    }
     if (url.pathname === '/api/files' && route.request().method() === 'POST') { uploads.push(route); return; }
     if (url.pathname.startsWith('/api/')) return route.fulfill({ json: url.pathname.endsWith('/approvals') ? { requests: [] } : url.pathname === '/api/workspace/status' ? { available: false } : [] });
     return route.continue();
@@ -135,20 +144,20 @@ try {
     });
   }
   for (const action of ['other', 'blank', 'tab', 'window-blur']) {
-    await check(`first send: delayed search verification respects ${action}`, async ({ page, input, other, load, begin, holdSearch, releaseSearch, finish }) => {
-      await load(); holdSearch(); await begin(); await expect(input).toBeDisabled();
+    await check(`first send: delayed search verification respects ${action}`, async ({ page, input, other, load, begin, holdSearch, releaseSearch, startStream, finishStream }) => {
+      await load(); holdSearch(); await begin(); await startStream(); await expect(input).toBeDisabled();
       if (action === 'other') await other.click();
       if (action === 'blank') await page.locator('#blank').click();
       if (action === 'tab') await page.keyboard.press('Tab');
       if (action === 'window-blur') await page.evaluate(() => window.dispatchEvent(new Event('blur')));
       await releaseSearch(); await expect(input).toBeEnabled(); await expect(input).not.toBeFocused();
-      await finish(); await expect(page.getByText('Synthetic response.', { exact: true })).toBeVisible(); await expect(input).not.toBeFocused();
+      await finishStream(); await expect(input).not.toBeFocused();
       if (action === 'other') await expect(other).toBeFocused();
     });
   }
-  await check('first send restores after delayed search verification', async ({ input, load, begin, holdSearch, releaseSearch, finish }) => {
-    await load(); holdSearch(); await begin(); await expect(input).toBeDisabled();
-    await releaseSearch(); await expect(input).toBeFocused(); await finish(); await expect(input).toBeFocused();
+  await check('first send restores after delayed search verification', async ({ input, load, begin, holdSearch, releaseSearch, startStream, finishStream }) => {
+    await load(); holdSearch(); await begin(); await startStream(); await expect(input).toBeDisabled();
+    await releaseSearch(); await expect(input).toBeFocused(); await finishStream(); await expect(input).toBeFocused();
   });
   for (const move of [false, true]) await check(`HTTP unsaved rejection restores draft; moved=${move}`, async ({ input, other, requests, load, begin }) => {
     await load(); await begin('click'); if (move) await other.click();
@@ -178,6 +187,30 @@ try {
     assert.equal(requests.length, 0); await expect(input).toBeFocused();
     await input.press('Enter'); await expect.poll(() => requests.length).toBe(1); assert.equal(requests[0].request().postDataJSON().message.parts[0].text, 'First line\nA');
     await expect(input).toBeFocused(); await finish();
+  });
+  await check('both message copy buttons have accessible names', async ({ page, load }) => {
+    await load('?saved');
+    await expect(page.getByRole('button', { name: 'Copy message' })).toHaveCount(2);
+  });
+  await check('Escape closes bot skill suggestions without changing the draft', async ({ page, input, load }) => {
+    await load('?command');
+    await input.fill('/no');
+    const skill = page.getByRole('button', { name: /Summarize notes/ });
+    await expect(skill).toBeVisible();
+    await input.press('Escape');
+    await expect(skill).toHaveCount(0);
+    await expect(input).toHaveValue('/no');
+    await input.press('t');
+    await expect(skill).toBeVisible();
+  });
+  await check('command shortcut inserts into the draft without sending', async ({ page, input, load }) => {
+    await load('?command');
+    await input.fill('/ne existing\nnotes');
+    await input.press('Control+/');
+    await page.getByRole('menuitem', { name: /Start a fresh chat/ }).click();
+    await expect(input).toHaveValue('/new existing\nnotes');
+    await expect(input).toBeFocused();
+    assert.deepEqual(await page.evaluate(() => window.commands), []);
   });
   for (const move of [false, true]) await check(`async rejected command retains draft and respects moved=${move}`, async ({ page, input, send, other, load }) => {
     await load('?command'); await input.fill('Synthetic command'); await send.click();

@@ -62,6 +62,10 @@ After configuring `.env`, use `bash scripts/build-images.sh` for web and worker,
 
 When rotating encryption keys, retain the old key while adding a new primary key; see [encryption and runtime architecture](development.md#architecture). Losing the key makes encrypted credentials unreadable. Do not revoke the old key before all stored secrets are rewrapped and backups have a recovery plan.
 
+All web and worker replicas must write under the new primary before the final rewrap. Enrolled authenticator-app secrets and pending enrollments keep their original account binding. An official plan connection defers rotation while a sign-in, token operation, protected transfer, native model grant or associated learning handoff still needs the current credentials. The worker reports counts for the affected stores. Complete or reconcile the operation, or let an unused sign-in expire. Active native Hermes learning handoffs also retain an immutable snapshot until completion or expiry (15 minutes). Restart the worker with both keys after these records clear. The worker rewraps MCP widget payloads and results during their visibility window and ChatGPT companion payloads through the recovery deadline.
+
+An in-progress ChatGPT companion sign-in keeps the credential it is replacing on the old key for up to ten minutes. If the worker reports `user_credentials`, rerun rotation with both keys after that sign-in completes, is cancelled, or expires.
+
 ## Standalone VPS with local accounts
 
 This is one installation/organization, not a multi-tenant SaaS boundary. Local and directory accounts with the same email remain **different users** with different private chats, files, tokens and permissions. Local accounts do not inherit `ADMIN_UPNS`, `ADMIN_GROUPS`, directory memberships or Microsoft 365 tokens. Admins can explicitly add them to portal groups using direct membership. Their policy identifier is `local:<username>`; local users can use public apps/org bots, while directory group restrictions remain in force. Admins can manage the installation. There is no self-registration, email verification/linking, default local password, or authentication bypass.

@@ -6,6 +6,8 @@ Native caller bots learn reusable procedures after completed direct-chat runs. T
 
 The run completion hook creates a durable review receipt and enqueues `learning.review`. The worker reviews successful tool-using turns and explicit preference/correction messages. It skips failed, cancelled, interrupted, suspended, delegated, and scheduled runs. A review can return no lessons or up to three lessons.
 
+When someone continues a shared conversation, memory extraction and the learning reviewer use that person's new user messages as transcript evidence. This keeps copied statements and assistant summaries of them out of personal memory. Older copies lack provenance. For those chats, a linked opening sequence containing both user and assistant messages with the conversation's exact database creation timestamp is treated as copied history. This also excludes the opening sequence of a person's own historical share copy. A single-role legacy prefix has insufficient evidence for that check.
+
 Reviews use the configured company utility model, or the conversation model when eligible for organization-funded background work. Personal ChatGPT plans are never used for this work. With no eligible model, the review is skipped; later turns can learn after a utility model is configured. Calls use the existing `memory` usage purpose and are attributed to the source run and assistant message. The reviewer receives bounded text and completed tool results, has no execution tools, and has a 60-second timeout.
 
 This first implementation reviews eligible completed turns instead of Hermes's periodic ten-iteration skill trigger. It lets short recurring MCP workflows learn immediately. It does not interrupt the foreground reply or inject synthetic user messages.

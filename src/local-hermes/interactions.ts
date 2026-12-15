@@ -21,14 +21,18 @@ export function managedAnswer(prompt: ManagedPrompt, input: unknown): Record<str
   }
   return z.object({ value: z.string().max(16000) }).strict().parse(input);
 }
+/** Validate padded base64 without repeat groups that exhaust the regexp stack on multi-MiB files. */
+export function isAttachmentBase64(value: string): boolean {
+  return value.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(value);
+}
 export const nativeAttachment = z.object({ name: z.string().min(1).max(200).regex(/^[^\\/\x00-\x1f\x7f]+$/).refine(v => v !== '.' && v !== '..'),
   mediaType: z.string().min(1).max(100).regex(/^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/),
-  contentBase64: z.string().min(1).max(12 * 1024 * 1024).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
+  contentBase64: z.string().min(1).max(12 * 1024 * 1024).refine(isAttachmentBase64),
 }).strict();
 export type NativeAttachment = z.infer<typeof nativeAttachment>;
 export const nativeAttachments = z.array(nativeAttachment).max(8).superRefine((files, ctx) => {
   let total = 0;
-  for (const file of files) { const bytes = Buffer.from(file.contentBase64, 'base64').length; total += bytes; if (bytes > 8 * 1024 * 1024) ctx.addIssue({ code: 'custom', message: 'A native attachment exceeds 8 MB.' }); }
+  for (const file of files) { const bytes = Buffer.byteLength(file.contentBase64, 'base64'); total += bytes; if (bytes > 8 * 1024 * 1024) ctx.addIssue({ code: 'custom', message: 'A native attachment exceeds 8 MB.' }); }
   if (total > 16 * 1024 * 1024) ctx.addIssue({ code: 'custom', message: 'Native attachments exceed 16 MB in total.' });
 });
 export const managedControl = z.discriminatedUnion('operation', [

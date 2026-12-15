@@ -18,6 +18,9 @@ import { db, schema } from "@/db";
 import { loadPrincipal } from "@/lib/auth/groups";
 import { commitVoiceBatch, type VoiceBatch } from "@/lib/voice/turn";
 import { prepareVoiceConversation } from "@/lib/voice/conversation";
+import { VOICE_TURN_BYTES } from "@/lib/voice/batches";
+import { readBoundedJson } from "@/lib/voice/http";
+import { compactTranscript } from "@/lib/voice/policy";
 import { resolveTurnTarget } from "@/lib/agent/target";
 
 beforeAll(async () => {
@@ -56,6 +59,21 @@ describe("voice transcript and durable bot admission", () => {
     expect(run.botId).toBe("bot"); expect(run.appId).toBe("model");
     expect(await db.select().from(schema.hermesRunContexts)).toHaveLength(1);
   });
+  it("reads a long foreground request, persists the complete utterance, and reuses its admitted run", async () => {
+    const input = batch();
+    const text = "語".repeat(40000);
+    input.fragments[0].text = text;
+    input.fragments = compactTranscript(input.fragments);
+    const request = () => new Request("https://voice.test/api/voice/turn", { method: "POST", body: JSON.stringify(input) });
+    await expect(readBoundedJson(request())).rejects.toMatchObject({ status: 413 }); // Session and reaction endpoints keep their original bound.
+    const decoded = await readBoundedJson(request(), VOICE_TURN_BYTES) as VoiceBatch;
+    const admitted = await commitVoiceBatch(fixture.principal!, decoded);
+    expect(await commitVoiceBatch(fixture.principal!, { ...decoded, delegate: false })).toEqual(admitted);
+    const userRows = await db.select().from(schema.messages).where(eq(schema.messages.role, "user"));
+    expect(userRows.map(row => row.parts)).toEqual([[{ type: "text", text }]]);
+    expect(fixture.enqueue).toHaveBeenCalledTimes(1);
+  });
+
   it("saves speech once and admits one run on repeated and concurrent requests", async () => {
     const first = await commitVoiceBatch(fixture.principal!, batch());
     const retries = await Promise.all([commitVoiceBatch(fixture.principal!, batch()), commitVoiceBatch(fixture.principal!, batch())]);

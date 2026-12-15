@@ -77,7 +77,9 @@ export class EventTap {
   }
 
   close() {
+    this.ended = true;
     this.controller.abort();
+    this.wake();
   }
 }
 

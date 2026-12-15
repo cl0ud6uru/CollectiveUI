@@ -21,10 +21,11 @@ public struct VoiceRequestPolicy: Sendable {
                   isSession ? (query["conversationId"] == nil || query["conversationId"] == conversationId) : query["conversationId"] == conversationId
             else { throw APIError.invalidURL }
         } else {
+            let maxBodyBytes = url.path == "/api/voice/turn" ? 1_048_576 : 64_000
             guard items.isEmpty, !url.path.hasSuffix("/avatar"),
                   body?[isSession ? "chatId" : "conversationId"]?.stringValue == conversationId,
                   !isSession || body?["conversationId"] == nil || body?["conversationId"]?.stringValue == conversationId,
-                  let body, try JSONEncoder().encode(body).count <= 64000 else { throw APIError.invalidURL }
+                  let body, try JSONEncoder().encode(body).count <= maxBodyBytes else { throw APIError.invalidURL }
         }
         var result = url
         result.path = url.path.replacingOccurrences(of: "/api/voice/", with: "/api/mobile/v1/voice/")

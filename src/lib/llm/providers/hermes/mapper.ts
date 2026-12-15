@@ -143,7 +143,7 @@ export class HermesMapper {
     if (!this.state.denied.includes(toolCallId)) this.state.denied.push(toolCallId);
   }
 
-  onEvent(e: HermesEvent): Step {
+  onEvent(e: HermesEvent, fromStatus = false): Step {
     const parts: LanguageModelV4StreamPart[] = e.event === "approval.request" ? [] : this.flushHeld();
     switch (e.event) {
       case "message.delta":
@@ -238,7 +238,19 @@ export class HermesMapper {
       case "run.completed": {
         const output = str(e.output);
         // Nothing streamed (e.g. the turn ran in a Hermes desktop's live Bot Chat): show the final answer.
-        if (!this.sawText && output) this.text(parts, output);
+        if (fromStatus && output) {
+          // Tool replies can start with blank lines that Hermes trims from status.output.
+          // Preserve the formatting already displayed and append only the missing suffix.
+          const exact = output.startsWith(this.streamedText);
+          const prefix = exact ? this.streamedText : this.streamedText.trimStart();
+          const final = exact ? output : output.trimStart();
+          if (final.startsWith(prefix)) this.text(parts, final.slice(prefix.length));
+          else if (prefix.trimEnd() !== final.trimEnd()) {
+            // An unrelated interim message stays in its own part.
+            this.endText(parts);
+            this.text(parts, output);
+          }
+        } else if (!this.sawText && output) this.text(parts, output);
         this.endText(parts);
         return { parts, outcome: { kind: "completed", usage: usageFrom(e.usage), output, runtime: (e.runtime ?? {}) as { provider?: string; model?: string } } };
       }

@@ -27,17 +27,19 @@ export type BranchInfo = { index: number; total: number; onPrev: () => void; onN
 export type MessageVariant = "plain" | "bubbles";
 export type BubbleTint = { bg: string; fg: string };
 
+const messageAction = "inline-flex items-center justify-center rounded-lg p-1.5 hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent max-sm:size-11 pointer-coarse:size-11";
+
 function BranchSwitcher({ info }: { info?: BranchInfo }) {
   if (!info || info.total < 2) return null;
   return (
     <div className="flex items-center text-xs text-muted">
-      <button onClick={info.onPrev} disabled={info.index === 0} className="rounded p-1 hover:bg-hover disabled:opacity-30" aria-label="Previous version">
+      <button onClick={info.onPrev} disabled={info.index === 0} className="grid place-items-center rounded p-1 hover:bg-hover disabled:opacity-30 max-sm:size-11 pointer-coarse:size-11" aria-label="Previous version">
         <ChevronLeft className="h-4 w-4" />
       </button>
       <span className="tabular-nums">
         {info.index + 1}/{info.total}
       </span>
-      <button onClick={info.onNext} disabled={info.index === info.total - 1} className="rounded p-1 hover:bg-hover disabled:opacity-30" aria-label="Next version">
+      <button onClick={info.onNext} disabled={info.index === info.total - 1} className="grid place-items-center rounded p-1 hover:bg-hover disabled:opacity-30 max-sm:size-11 pointer-coarse:size-11" aria-label="Next version">
         <ChevronRight className="h-4 w-4" />
       </button>
     </div>
@@ -148,16 +150,16 @@ export function UserMessage({
             {text}
           </div>
         ))}
-      <div className="flex items-center gap-1 text-muted sm:opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+      <div className="flex flex-wrap items-center justify-end gap-1 text-muted sm:[@media(hover:hover)]:opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
         {!readOnly && onReply && replyContext(message) && <button type="button" onClick={onReply} aria-label="Reply to your message" className="flex h-11 w-11 items-center justify-center rounded-lg hover:bg-hover"><Reply className="h-4 w-4" /></button>}
         <Tip label="Copy">
           <span>
-            <CopyButton text={text} label="" className="rounded-lg p-1.5 hover:bg-hover" />
+            <CopyButton text={text} label="" className={messageAction} />
           </span>
         </Tip>
         {!readOnly && onEdit && (
           <Tip label="Edit message">
-            <button onClick={() => { setDraft(text); setEditing(true); }} className="rounded-lg p-1.5 hover:bg-hover" aria-label="Edit message">
+            <button onClick={() => { setDraft(text); setEditing(true); }} className={messageAction} aria-label="Edit message">
               <Pencil className="h-3.5 w-3.5" />
             </button>
           </Tip>
@@ -380,14 +382,14 @@ export function AssistantMessage({
         {!streaming && !message.parts.some((p) => isToolUIPart(p) && p.state === "approval-requested") && (
           <div
             className={cn(
-              "mt-2 flex items-center gap-0.5 text-muted transition-opacity",
-              isLast ? "opacity-100" : "sm:opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+              "mt-2 flex flex-wrap items-center gap-0.5 text-muted transition-opacity",
+              isLast ? "opacity-100" : "sm:[@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-within:opacity-100",
             )}
           >
             {!runs.some(run => run.speaker) && replyButton()}
             <Tip label="Copy">
               <span>
-                <CopyButton text={text} label="" className="rounded-lg p-1.5 hover:bg-hover" />
+                <CopyButton text={text} label="" className={messageAction} />
               </span>
             </Tip>
             {!readOnly && (
@@ -395,7 +397,7 @@ export function AssistantMessage({
                 <Tip label="Good response">
                   <button
                     onClick={() => onFeedback?.(feedback === 1 ? null : 1)}
-                    className={cn("rounded-lg p-1.5 hover:bg-hover", feedback === 1 && "text-fg")}
+                    className={cn(messageAction, feedback === 1 && "text-fg")}
                     aria-label="Good response"
                   >
                     <ThumbsUp className={cn("h-3.5 w-3.5", feedback === 1 && "fill-current")} />
@@ -404,7 +406,7 @@ export function AssistantMessage({
                 <Tip label="Bad response">
                   <button
                     onClick={() => onFeedback?.(feedback === -1 ? null : -1)}
-                    className={cn("rounded-lg p-1.5 hover:bg-hover", feedback === -1 && "text-fg")}
+                    className={cn(messageAction, feedback === -1 && "text-fg")}
                     aria-label="Bad response"
                   >
                     <ThumbsDown className={cn("h-3.5 w-3.5", feedback === -1 && "fill-current")} />
@@ -412,7 +414,7 @@ export function AssistantMessage({
                 </Tip>
                 {onRegenerate && (
                   <Tip label="Regenerate">
-                    <button onClick={onRegenerate} className="rounded-lg p-1.5 hover:bg-hover" aria-label="Regenerate">
+                    <button onClick={onRegenerate} className={messageAction} aria-label="Regenerate">
                       <RefreshCw className="h-3.5 w-3.5" />
                     </button>
                   </Tip>
@@ -421,7 +423,7 @@ export function AssistantMessage({
             )}
             <BranchSwitcher info={branch} />
             {message.metadata?.model && (
-              <span className="ml-2 hidden text-xs text-subtle group-hover:inline">{message.metadata.model}</span>
+              <span className="ml-2 hidden min-w-0 truncate text-xs text-subtle group-hover:inline">{message.metadata.model}</span>
             )}
           </div>
         )}

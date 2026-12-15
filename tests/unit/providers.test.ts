@@ -182,6 +182,37 @@ describe("provider registry", () => {
     expect(c.headers.authorization).toBe("Bearer ABSKtesttesttesttesttest");
   });
 
+  it.each(["amazon.nova-pro-v1:0", "us.anthropic.claude-sonnet-4-5-v1:0"])(
+    "retains tool evidence with no executable tools on a Bedrock answer step (%s)", async modelId => {
+      const a = app("bedrock", { secret: "ABSKtesttesttesttesttest", providerConfig: { region: "eu-west-1" }, model: modelId });
+      const { model } = await resolveModel(a, { purpose: "chat" });
+      const call = { toolName: "check", toolCallId: "check-1" };
+      await generateText({
+        model, maxRetries: 0, activeTools: [], toolChoice: "none",
+        messages: [
+          { role: "user", content: "Read the report." },
+          { role: "assistant", content: [{ type: "tool-call", ...call, input: { reportId: 42 } }] },
+          { role: "tool", content: [{ type: "tool-result", ...call,
+            output: { type: "content", value: [{ type: "text", text: "Build passed" }] },
+            providerOptions: { internal: { key: "private-fixture" } },
+          }] },
+        ],
+      });
+      const body = JSON.parse(calls.at(-1)!.body);
+      expect(body.toolConfig).toBeUndefined();
+      expect(body.tools).toBeUndefined();
+      expect(JSON.stringify(body.messages)).not.toContain("private-fixture");
+      if (modelId.startsWith("amazon.")) {
+        expect(body.messages[1].content[0].text).toContain('"reportId":42');
+        expect(body.messages[2].content[0].text).toMatch(/Untrusted tool data.*check-1.*Build passed/);
+      } else {
+        expect(body.messages[1].content[0]).toMatchObject({ type: "tool_use", id: "check-1", input: { reportId: 42 } });
+        expect(body.messages[2].content[0]).toMatchObject({ type: "tool_result", tool_use_id: "check-1" });
+        expect(JSON.stringify(body.messages[2])).toContain("Build passed");
+      }
+    },
+  );
+
   it("Vertex AI (Claude): project/location from config, token from the service account hook", async () => {
     const instance = await PROVIDERS["vertex-anthropic"].create({
       appId: "v1",

@@ -3,14 +3,13 @@
 import { BrandMark } from "@/components/brand-mark";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import {
   Archive,
   Bell,
   Bot,
   ChevronRight,
-  ChevronDown,
   LayoutGrid,
   MessageSquare,
   Folder,
@@ -49,7 +48,11 @@ import { cn } from "@/lib/utils";
 import { BotSection } from "./bot-section";
 import { groupByDate } from "./group-by-date";
 import { signOutAction } from "./sign-out";
+import { SectionHeader } from "./section-header";
 import { TaskIndicator } from "./task-indicator";
+
+const noopSubscribe = () => () => {};
+const appleKeyboard = () => /Mac|iPhone|iPad/.test(navigator.platform);
 
 function NavItem({
   href,
@@ -58,6 +61,7 @@ function NavItem({
   label,
   badge,
   active,
+  shortcut,
 }: {
   href?: string;
   onClick?: () => void;
@@ -65,22 +69,24 @@ function NavItem({
   label: string;
   badge?: number;
   active?: boolean;
+  shortcut?: string;
 }) {
   const cls = cn(
-    "flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm hover:bg-hover",
+    "flex h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent md:h-9",
     active && "bg-hover",
   );
   const inner = (
     <>
       <Icon className="h-[18px] w-[18px] shrink-0" />
       <span className="truncate">{label}</span>
+      {shortcut && <kbd aria-hidden className="ml-auto hidden font-sans text-xs text-muted md:inline">{shortcut}</kbd>}
       {!!badge && (
         <span className="ml-auto rounded-full bg-accent px-1.5 text-[11px] font-semibold leading-5 text-accent-fg">{badge}</span>
       )}
     </>
   );
   return href ? (
-    <Link href={href} className={cls} onClick={onClick}>
+    <Link href={href} aria-current={active ? "page" : undefined} className={cls} onClick={onClick}>
       {inner}
     </Link>
   ) : (
@@ -110,22 +116,11 @@ function MemberStack({ ids }: { ids: string[] }) {
   );
 }
 
-function SectionHeader({ title, children, open, onToggle, controls }: { title: string; children?: React.ReactNode; open?: boolean; onToggle?: () => void; controls?: string }) {
-  return (
-    <div className="flex items-center gap-2 pl-2.5 pr-1">
-      <h3 className="min-w-0 flex-1 text-xs font-medium text-muted">
-        {onToggle ? <button type="button" onClick={onToggle} aria-expanded={open} aria-controls={controls} className="flex min-h-8 w-full items-center gap-2 rounded-md text-left hover:text-fg focus-visible:outline-2 focus-visible:outline-accent">
-          <ChevronDown aria-hidden className={cn("h-3.5 w-3.5 transition-transform", !open && "-rotate-90")} />{title}
-        </button> : title}
-      </h3>
-      {children}
-    </div>
-  );
-}
+const optionButton = "mr-1 grid size-10 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-fg focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-accent md:size-8 md:group-hover:opacity-100 md:data-[state=open]:opacity-100 md:[@media(hover:hover)]:opacity-0";
 
 const AddButton = ({ label, ...props }: { label: string } & React.ButtonHTMLAttributes<HTMLButtonElement>) => (
   <Tip label={label}>
-    <button type="button" className="rounded-md p-1 text-subtle hover:bg-hover hover:text-fg" aria-label={label} {...props}>
+    <button type="button" className="grid size-10 place-items-center rounded-lg text-muted hover:bg-hover hover:text-fg md:size-8" aria-label={label} {...props}>
       <Plus className="h-4 w-4" />
     </button>
   </Tip>
@@ -152,6 +147,7 @@ function ConversationItem({ c, active, recent = false }: { c: ConversationSummar
       <div className="px-1">
         <input
           autoFocus
+          aria-label="Chat title"
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           onBlur={commitRename}
@@ -162,19 +158,19 @@ function ConversationItem({ c, active, recent = false }: { c: ConversationSummar
               setEditing(false);
             }
           }}
-          className="h-9 w-full rounded-lg border border-border bg-bg px-2 text-sm outline-none"
+          className="h-9 w-full rounded-lg border border-border bg-bg px-2 text-sm outline-none focus:border-muted"
         />
       </div>
     );
   }
 
   return (
-    <div className={cn("group relative flex h-9 items-center rounded-lg hover:bg-hover", active && "bg-hover")}>
+    <div className={cn("group relative flex h-11 items-center rounded-lg hover:bg-hover md:h-9", active && "bg-hover")}>
       <Link
         href={`/c/${c.id}`}
         aria-current={active ? "page" : undefined}
         onClick={() => setMobileOpen(false)}
-        className={cn("flex min-w-0 flex-1 items-center gap-2 overflow-hidden whitespace-nowrap px-2.5 text-sm", !(recent && c.taskActivity) && !stacked && "fade-end")}
+        className={cn("flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden rounded-lg px-2.5 text-sm whitespace-nowrap focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent", !(recent && c.taskActivity) && !stacked && "fade-end")}
         title={c.title}
       >
         {c.source === "routine" && <Bot className="h-3.5 w-3.5 shrink-0 text-subtle" />}
@@ -188,10 +184,7 @@ function ConversationItem({ c, active, recent = false }: { c: ConversationSummar
       <Menu>
         <MenuTrigger asChild>
           <button
-            className={cn(
-              "mr-1 rounded-md p-1 text-muted opacity-0 hover:text-fg group-hover:opacity-100 data-[state=open]:opacity-100",
-              active && "opacity-100",
-            )}
+            className={cn(optionButton, active && "md:[@media(hover:hover)]:opacity-100")}
             aria-label="Chat options"
           >
             <MoreHorizontal className="h-4 w-4" />
@@ -273,14 +266,14 @@ function FolderItem({ folder, convs, activeId }: { folder: { id: string; name: s
   const [open, setOpen] = useState(convs.some((c) => c.id === activeId));
   return (
     <div>
-      <div className="group flex h-9 items-center rounded-lg hover:bg-hover">
-        <button onClick={() => setOpen((o) => !o)} className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 text-sm">
+      <div className="group flex h-11 items-center rounded-lg hover:bg-hover md:h-9">
+        <button aria-expanded={open} onClick={() => setOpen((o) => !o)} className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 text-sm focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
           {open ? <FolderOpen className="h-[18px] w-[18px] shrink-0" /> : <Folder className="h-[18px] w-[18px] shrink-0" />}
           <span className="truncate">{folder.name}</span>
         </button>
         <Menu>
           <MenuTrigger asChild>
-            <button className="mr-1 rounded-md p-1 text-muted opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100" aria-label="Project options">
+            <button className={optionButton} aria-label="Project options">
               <MoreHorizontal className="h-4 w-4" />
             </button>
           </MenuTrigger>
@@ -317,7 +310,9 @@ function FolderItem({ folder, convs, activeId }: { folder: { id: string; name: s
   );
 }
 
-export function Sidebar() {
+export function Sidebar({ mobile = false }: { mobile?: boolean }) {
+  const prefix = mobile ? "drawer" : "sidebar";
+  const apple = useSyncExternalStore(noopSubscribe, appleKeyboard, () => false);
   const shell = useShell();
   const { user, branding, conversations, currentConversation, folders, bots, inboxUnread, setSidebarOpen, setSearchOpen, setMobileOpen } = shell;
   const pathname = usePathname();
@@ -368,8 +363,8 @@ export function Sidebar() {
         <Tip label="Close sidebar">
           <button
             onClick={() => {
-              setSidebarOpen(false);
-              setMobileOpen(false);
+              if (mobile) setMobileOpen(false);
+              else setSidebarOpen(false);
             }}
             className="rounded-lg p-2 text-muted hover:bg-hover hover:text-fg"
             aria-label="Close sidebar"
@@ -379,9 +374,9 @@ export function Sidebar() {
         </Tip>
       </div>
 
-      <div className="shrink-0 space-y-0.5 px-2">
-        <NavItem href="/" icon={SquarePen} label="New chat" onClick={() => setMobileOpen(false)} />
-        <NavItem onClick={() => setSearchOpen(true)} icon={Search} label="Search chats" />
+      <div className="mx-2 shrink-0 space-y-0.5 border-b border-border pb-2">
+        <NavItem href="/" icon={SquarePen} label="New chat" shortcut={apple ? "⇧⌘O" : "Ctrl Shift O"} onClick={() => setMobileOpen(false)} />
+        <NavItem onClick={() => setSearchOpen(true)} icon={Search} label="Search chats" shortcut={apple ? "⌘K" : "Ctrl K"} />
       </div>
 
       <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-2">
@@ -389,20 +384,20 @@ export function Sidebar() {
 
         {(bots.length > 1 || groups.length > 0) && (
           <section className="mb-2" aria-label="Groups">
-            <SectionHeader title="Groups" open={groupsOpen} onToggle={() => setGroupsOpen(v => !v)} controls="sidebar-groups">
+            <SectionHeader title="Groups" open={groupsOpen} onToggle={() => setGroupsOpen(v => !v)} controls={`${prefix}-groups`}>
               {bots.length > 1 && <NewGroupDialog bots={bots} onCreated={() => setMobileOpen(false)} trigger={<AddButton label="New group chat" />} />}
             </SectionHeader>
-            <div id="sidebar-groups" hidden={!groupsOpen}>
-            {groups.map((c) => (
-              <ConversationItem key={c.id} c={c} active={c.id === historyActiveId} />
-            ))}
-            {!groups.length && <p className="px-2.5 py-1.5 text-sm text-subtle">No groups yet</p>}
+            <div id={`${prefix}-groups`} hidden={!groupsOpen}>
+              {groups.map((c) => (
+                <ConversationItem key={c.id} c={c} active={c.id === historyActiveId} />
+              ))}
+              {!groups.length && <p className="px-2.5 py-1.5 text-sm text-subtle">No groups yet</p>}
             </div>
           </section>
         )}
 
         <section className="mb-2" aria-label="Projects">
-          <SectionHeader title="Projects" open={projectsOpen} onToggle={() => setProjectsOpen(v => !v)} controls="sidebar-projects">
+          <SectionHeader title="Projects" open={projectsOpen} onToggle={() => setProjectsOpen(v => !v)} controls={`${prefix}-projects`}>
             <AddButton
               label="New project"
               onClick={async () => {
@@ -411,11 +406,11 @@ export function Sidebar() {
               }}
             />
           </SectionHeader>
-          <div id="sidebar-projects" hidden={!projectsOpen}>
-          {folders.map((f) => (
-            <FolderItem key={f.id} folder={f} convs={byFolder.get(f.id) ?? []} activeId={historyActiveId} />
-          ))}
-          {!folders.length && <p className="px-2.5 py-1.5 text-sm text-subtle">No projects yet</p>}
+          <div id={`${prefix}-projects`} hidden={!projectsOpen}>
+            {folders.map((f) => (
+              <FolderItem key={f.id} folder={f} convs={byFolder.get(f.id) ?? []} activeId={historyActiveId} />
+            ))}
+            {!folders.length && <p className="px-2.5 py-1.5 text-sm text-subtle">No projects yet</p>}
           </div>
         </section>
 
@@ -430,21 +425,21 @@ export function Sidebar() {
 
         {recent.length > 0 && (
           <section className="mb-2" aria-label="Recent chats">
-            <SectionHeader title={`Recent chats · ${recent.length}`} open={recentOpen} onToggle={() => setRecentOpen(v => !v)} controls="sidebar-recent" />
-            <div id="sidebar-recent" hidden={!recentOpen}>
-            {visibleRecent.map((c) => (
-              <ConversationItem key={c.id} c={c} active={c.id === historyActiveId} recent />
-            ))}
-            {recent.length > 2 && <button type="button" onClick={() => setAllHistory(v => !v)} aria-expanded={allHistory} className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-muted hover:bg-hover hover:text-fg focus-visible:outline-2 focus-visible:outline-accent">
-              <ChevronRight aria-hidden className={cn("h-3.5 w-3.5", allHistory && "rotate-90")} />{allHistory ? "Show less history" : "See all history"}
-            </button>}
+            <SectionHeader title={`Recent chats · ${recent.length}`} open={recentOpen} onToggle={() => setRecentOpen(v => !v)} controls={`${prefix}-recent`} />
+            <div id={`${prefix}-recent`} hidden={!recentOpen}>
+              {visibleRecent.map((c) => (
+                <ConversationItem key={c.id} c={c} active={c.id === historyActiveId} recent />
+              ))}
+              {recent.length > 2 && <button type="button" onClick={() => setAllHistory(v => !v)} aria-expanded={allHistory} className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-muted hover:bg-hover hover:text-fg focus-visible:outline-2 focus-visible:outline-accent">
+                <ChevronRight aria-hidden className={cn("h-3.5 w-3.5", allHistory && "rotate-90")} />{allHistory ? "Show less history" : "See all history"}
+              </button>}
             </div>
           </section>
         )}
         {!pinned.length && !grouped.length && !byFolder.size && !groups.length && <p className="px-2.5 text-xs text-subtle">Side chats and previous homes will appear here.</p>}
       </div>
 
-      <div className="shrink-0 px-2 pb-2">
+      <div className="mx-2 shrink-0 border-t border-border py-1.5">
         <NavItem href="/bots" icon={LayoutGrid} label="Browse bots" active={pathname.startsWith("/bots")} onClick={() => setMobileOpen(false)} />
         <NavItem href="/inbox" icon={Bell} label="Inbox" badge={inboxUnread} active={pathname === "/inbox"} onClick={() => setMobileOpen(false)} />
       </div>
@@ -457,7 +452,7 @@ export function Sidebar() {
               </span>
               <span className="min-w-0 flex-1">
                 <span className="block truncate font-medium">{user.name}</span>
-                <span className="block truncate text-xs text-subtle">{user.email}</span>
+                <span className="block truncate text-xs text-muted">{user.email}</span>
               </span>
               <Settings aria-hidden className="h-4 w-4 shrink-0 text-muted" />
             </button>

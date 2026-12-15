@@ -294,6 +294,129 @@ final class ChatRecoveryTests: XCTestCase {
         XCTAssertEqual(fixture.postCount, 1)
     }
 
+    func testUnconfirmedGroupSendRetriesItsOriginalIdentityAfterReopening() async throws {
+        fixture.group = true
+        fixture.omitPendingMessage = true
+        let model = ChatModel(app: app, conversationId: "chat-a", newChatTarget: nil)
+        await model.activate()
+        model.composerText = "First group message"
+        model.send()
+        await waitUntil { !model.isStreaming && model.canRetryOriginalMessage }
+        let original = try XCTUnwrap(fixture.bodies.first)
+        model.composerText = "Separate draft"
+        model.deactivate()
+        let reopened = ChatModel(app: app, conversationId: "chat-a", newChatTarget: nil)
+        await reopened.activate()
+        XCTAssertTrue(reopened.isGroup)
+        XCTAssertFalse(reopened.canSend)
+        XCTAssertTrue(reopened.canRetryOriginalMessage)
+        fixture.omitPendingMessage = false
+        reopened.retryOriginalMessage()
+        await waitUntil { !reopened.isStreaming && !reopened.needsMessageStatusCheck }
+        XCTAssertEqual(fixture.bodies, [original, original])
+        XCTAssertEqual(reopened.messages.filter { $0.role == .user }.count, 1)
+        XCTAssertEqual(reopened.composerText, "Separate draft")
+        XCTAssertTrue(reopened.canSend)
+        reopened.deactivate()
+    }
+
+    func testSavedUnansweredGroupPromptRequiresExplicitReplyRetryAfterReopening() async throws {
+        fixture.group = true
+        fixture.omitPendingReply = true
+        let model = chat()
+        await model.activate()
+        model.composerText = "Ask the group"
+        model.send()
+        await waitUntil { !model.isStreaming && model.canRetryOriginalMessage }
+        let original = try XCTUnwrap(fixture.bodies.first?.objectValue)
+        model.composerText = "My next question"
+        model.deactivate()
+
+        let reopened = ChatModel(app: app, conversationId: "chat-a", newChatTarget: nil)
+        await reopened.activate()
+        await reopened.checkMessageStatus()
+        XCTAssertEqual(fixture.postCount, 1)
+        XCTAssertEqual(reopened.retryOriginalMessageTitle, "Retry group reply")
+        XCTAssertTrue(reopened.canSend, "A saved prompt's optional retry must not block the next draft")
+        reopened.retryOriginalMessage()
+        reopened.retryOriginalMessage()
+        await waitUntil { fixture.postCount == 2 && !reopened.isStreaming && reopened.canRetryOriginalMessage }
+        let originalID = try XCTUnwrap(original["message"]?["id"]?.stringValue)
+        XCTAssertEqual(fixture.messageIDs, [originalID, originalID])
+        XCTAssertEqual(fixture.bodies.last?["recoverGroupReply"], .bool(true))
+
+        // The original attempt may finish while a guarded retry is refused.
+        // A read must surface its saved child even when the snapshot still selects the prompt.
+        fixture.omitPendingReply = false
+        fixture.selectedLeaf = originalID
+        await reopened.checkMessageStatus()
+        XCTAssertEqual(fixture.postCount, 2)
+        XCTAssertEqual(reopened.messages.map(\.role), [.user, .assistant])
+        XCTAssertFalse(reopened.canRetryOriginalMessage)
+        XCTAssertNil(reopened.conversationState.pendingSubmission)
+        XCTAssertEqual(reopened.composerText, "My next question")
+        XCTAssertTrue(reopened.canSend)
+        reopened.deactivate()
+    }
+
+    func testOpeningAnUnansweredGroupPromptCanRecoverWithoutALocalSubmission() async {
+        fixture.group = true
+        fixture.omitPendingReply = true
+        let prompt = UIMessage(id: "saved-elsewhere", role: .user, parts: [.text(TextPart(text: "Question from another device"))])
+        fixture.user = prompt
+        let model = ChatModel(app: app, conversationId: "chat-a", newChatTarget: nil)
+        await model.activate()
+        XCTAssertNil(model.conversationState.pendingSubmission)
+        XCTAssertTrue(model.canRetryOriginalMessage)
+        model.composerText = "Independent next question"
+        XCTAssertTrue(model.canSend)
+        model.retryOriginalMessage()
+        await waitUntil { fixture.postCount == 1 && !model.isStreaming && model.canRetryOriginalMessage }
+        XCTAssertEqual(fixture.bodies.first?["recoverGroupReply"], .bool(true))
+        XCTAssertEqual(fixture.messageIDs, [prompt.id])
+        XCTAssertEqual(model.composerText, "Independent next question")
+        model.deactivate()
+    }
+
+    func testGroupRetryLoadsALateAnswerWithoutPostingFromAnotherDevice() async {
+        fixture.group = true
+        fixture.omitPendingReply = true
+        fixture.user = UIMessage(id: "saved-elsewhere", role: .user, parts: [.text(TextPart(text: "Existing question"))])
+        let model = ChatModel(app: app, conversationId: "chat-a", newChatTarget: nil)
+        await model.activate()
+        XCTAssertTrue(model.canRetryOriginalMessage)
+        fixture.omitPendingReply = false
+        fixture.selectedLeaf = fixture.user?.id
+        model.retryOriginalMessage()
+        await waitUntil { model.messages.last?.id == "reply-a" && !model.isCheckingMessageStatus }
+        XCTAssertEqual(fixture.postCount, 0)
+        XCTAssertFalse(model.canRetryOriginalMessage)
+        model.deactivate()
+    }
+
+    func testOversizedImportKeepsItsErrorOnTheOriginalDraft() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(Multipart.maximumFileBytes) + 1)
+        try handle.close()
+        let model = chat()
+        model.composerText = "Keep my draft"
+        model.importFile(at: url)
+        XCTAssertTrue(model.isUploading)
+        let reopened = chat()
+        let other = ChatModel(app: app, conversationId: "another-chat", newChatTarget: nil)
+        await waitUntil { !reopened.isUploading }
+        XCTAssertEqual(reopened.attachments.count, 1)
+        XCTAssertEqual(reopened.attachments.first?.errorText, AttachmentSizeError.tooLarge.localizedDescription)
+        XCTAssertTrue(other.attachments.isEmpty)
+        XCTAssertEqual(reopened.composerText, "Keep my draft")
+        XCTAssertFalse(reopened.canSend)
+        reopened.removeAttachment(id: try XCTUnwrap(reopened.attachments.first?.id))
+        XCTAssertTrue(reopened.canSend)
+    }
+
     func testGroupStopStillClosesRequestWithZeroRunCounts() async {
         fixture.group = true
         fixture.holdStream = true
@@ -589,6 +712,8 @@ private final class RecoveryFixture: @unchecked Sendable {
     var partialFailure = false
     var serverFailure = false
     var omitPendingMessage = false
+    var omitPendingReply = false
+    var selectedLeaf: String?
     var holdStream = false
     var holdAcceptedStream = false
     var emptyEOF = false
@@ -605,7 +730,7 @@ private final class RecoveryFixture: @unchecked Sendable {
     var snapshotDelay: TimeInterval = 0
     private(set) var snapshotCount = 0
     private(set) var postCount = 0
-    private var user: UIMessage?
+    var user: UIMessage?
 
     func response(_ request: URLRequest) -> FixtureProtocol.Reply {
         if request.url?.path == "/api/chat/chat-a/stop" {
@@ -664,13 +789,15 @@ private final class RecoveryFixture: @unchecked Sendable {
                         parts: [.text(TextPart(text: "Hermes refused the request. This Hermes server does not support original-file delivery yet. No files or prompt were sent.", state: "done"))]).toJSON()])]
             }
             if let user, !omitPendingMessage {
-                rows = [.object(["id": .string(user.id), "parentId": .null, "message": user.toJSON()]),
-                    .object(["id": "reply-a", "parentId": .string(user.id), "message": UIMessage(id: "reply-a", role: .assistant,
-                        parts: [.text(TextPart(text: "Recovered reply", state: "done"))]).toJSON()])]
+                rows = [.object(["id": .string(user.id), "parentId": .null, "message": user.toJSON()])]
+                if !omitPendingReply {
+                    rows.append(.object(["id": "reply-a", "parentId": .string(user.id), "message": UIMessage(id: "reply-a", role: .assistant,
+                        parts: [.text(TextPart(text: "Recovered reply", state: "done"))]).toJSON()]))
+                }
             }
             let snapshot: JSONValue = .object(["conversationId": "chat-a", "target": .object(["kind": "bot", "id": "hermes", "name": "Hermes", "hermes": .bool(unconfirmedCancellation)]),
                 "summary": .object(["id": "chat-a", "title": "Fixture chat", "isGroup": .bool(group)]),
-                "initialRows": .array(rows), "initialLeafId": rows.isEmpty ? .null : "reply-a", "resume": .bool(runningReply)])
+                "initialRows": .array(rows), "initialLeafId": selectedLeaf.map(JSONValue.string) ?? rows.last?["id"] ?? .null, "resume": .bool(runningReply)])
             return .init(status: snapshotStatus, data: try! JSONEncoder().encode(snapshot), delay: snapshotDelay)
         }
         return .init()

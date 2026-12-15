@@ -21,7 +21,13 @@ final class VoiceRequestPolicyTests: XCTestCase {
         XCTAssertThrowsError(try policy.validate(path: "/api/voice/session", method: "DELETE", body: nil))
     }
 
+    func testLongTurnsUseForegroundLimitWithoutIncreasingOtherOperationLimits() {
+        let body: JSONValue = .object(["conversationId": .string("chatA"), "text": .string(String(repeating: "語", count: 40_000))])
+        XCTAssertNoThrow(try policy.validate(path: "/api/voice/turn", method: "POST", body: body))
+        XCTAssertThrowsError(try policy.validate(path: "/api/voice/reaction", method: "POST", body: body))
+    }
+
     func testRejectsOversizedBridgeBodies() {
-        XCTAssertThrowsError(try policy.validate(path: "/api/voice/turn", method: "POST", body: .object(["conversationId": .string("chatA"), "text": .string(String(repeating: "x", count: 64001))])))
+        XCTAssertThrowsError(try policy.validate(path: "/api/voice/turn", method: "POST", body: .object(["conversationId": .string("chatA"), "text": .string(String(repeating: "x", count: 1_048_577))])))
     }
 }

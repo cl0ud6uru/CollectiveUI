@@ -2,7 +2,7 @@ import { sanitizeUndeliveredResults } from "@/lib/delegation/receipts";
 import { hasPendingAsyncTasks, isDelegationTool } from "@/lib/delegation/policy";
 import { getToolOrDynamicToolName, isToolUIPart } from "ai";
 import { eq, sql } from "drizzle-orm";
-import { db, type DbOrTx } from "@/db";
+import { db, type DbOrTx, type Tx } from "@/db";
 import { conversations, toolCalls, type ToolCallStatus } from "@/db/schema";
 import { setCurrentLeaf, updateMessageParts, upsertMessage, type PortalUIMessage } from "@/lib/chat/store";
 import { scheduleMemoryExtraction } from "@/lib/jobs";
@@ -39,7 +39,7 @@ export function hasPendingApproval(msg: PortalUIMessage) {
   return msg.parts.some((p) => isToolUIPart(p) && p.state === "approval-requested");
 }
 
-export async function logToolCalls(ctx: ToolLogContext, msg: PortalUIMessage) {
+export async function logToolCalls(ctx: ToolLogContext, msg: PortalUIMessage, tx?: Tx) {
   for (const p of msg.parts) {
     if (!isToolUIPart(p)) continue;
     const preliminary = "preliminary" in p && p.preliminary === true;
@@ -66,11 +66,12 @@ export async function logToolCalls(ctx: ToolLogContext, msg: PortalUIMessage) {
       output: jsonbSafe(output) as object | null,
       status,
     };
-    await db
+    const write = (tx ?? db)
       .insert(toolCalls)
       .values(values)
-      .onConflictDoUpdate({ target: [toolCalls.messageId, toolCalls.providerCallId], set: { runId: ctx.runId ?? null, status, output: values.output } })
-      .catch((err) => console.error("[agent] tool call log failed", err));
+      .onConflictDoUpdate({ target: [toolCalls.messageId, toolCalls.providerCallId], set: { runId: ctx.runId ?? null, status, output: values.output } });
+    if (tx) await write;
+    else await write.catch((err) => console.error("[agent] tool call log failed", err));
   }
 }
 

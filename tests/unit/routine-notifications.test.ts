@@ -17,7 +17,7 @@ vi.mock("@/db", async () => {
 
 import { db, schema } from "@/db";
 import { afterRunTransition } from "@/lib/runs/hooks";
-import { reconcileRoutines } from "@/lib/runs/sweeper";
+import { expireWaitingApprovals, reconcileRoutines } from "@/lib/runs/sweeper";
 import type { PortalUIMessage } from "@/lib/chat/store";
 import type { AgentRunStatus } from "@/lib/runs/types";
 
@@ -122,6 +122,53 @@ describe("durable routine Inbox notifications (production hooks with migrated PG
     expect(fixture.mail).toHaveBeenCalledTimes(1);
   });
 
+  it("closes unattended expired approvals, settles their routine and delivers one Inbox error", async () => {
+    const waiting = await transition("waiting", 0);
+    await afterRunTransition(waiting, "waiting", message);
+    const native = { deadlineAt: Date.now() + 60_000, sessionVersion: 0, stepsUsed: 1, maxSteps: 2, taskIds: [] };
+    await db.update(schema.agentRuns).set({ resumeState: { native } }).where(eq(schema.agentRuns.id, waiting.id));
+    await expireWaitingApprovals();
+    expect((await agent()).status).toBe("waiting");
+
+    await db.update(schema.agentRuns).set({ resumeState: { native: { ...native, deadlineAt: Date.now() - 1 } } }).where(eq(schema.agentRuns.id, waiting.id));
+    await expireWaitingApprovals();
+    await expireWaitingApprovals();
+    expect((await agent()).status).toBe("failed");
+    expect((await routine()).status).toBe("failed");
+    expect((await inbox()).map(item => item.kind).sort()).toEqual(["approval", "routine_error"]);
+    expect(fixture.mail).not.toHaveBeenCalled();
+  });
+
+  it("lets a second sweeper reach later approvals when an entire expiry batch fails", async () => {
+    const native = { deadlineAt: Date.now() - 1, sessionVersion: 0, stepsUsed: 1, maxSteps: 2, taskIds: [] };
+    await transition("waiting", 0);
+    await db.update(schema.agentRuns).set({ resumeState: { native } }).where(eq(schema.agentRuns.id, "agent-run"));
+    const ids = Array.from({ length: 20 }, (_, index) => `blocked-${index}`);
+    await db.insert(schema.messages).values(ids.map(id => ({ id, conversationId: "chat", role: "assistant" as const, parts: [
+      { type: "tool-remember", state: "approval-requested", toolCallId: "call", input: {}, approval: { id: "approval" } },
+    ] })));
+    await db.insert(schema.agentRuns).values(ids.map(id => ({ id, userId: "owner", conversationId: "chat", messageId: id,
+      botId: "bot", appId: "model", status: "waiting" as const, updatedAt: new Date(0), resumeState: { native } })));
+    const waiting = () => db.select({ id: schema.agentRuns.id }).from(schema.agentRuns).where(eq(schema.agentRuns.status, "waiting"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    await fixture.client!.exec("ALTER TABLE tool_calls ADD CONSTRAINT reject_blocked_run CHECK (run_id NOT LIKE 'blocked-%') NOT VALID");
+    try {
+      await Promise.all([expireWaitingApprovals(), expireWaitingApprovals()]);
+      await expireWaitingApprovals();
+      expect((await routine()).status).toBe("failed");
+      expect(await waiting()).toHaveLength(ids.length);
+      expect(log).toHaveBeenCalledTimes(ids.length);
+    } finally {
+      log.mockRestore();
+      await fixture.client!.exec("ALTER TABLE tool_calls DROP CONSTRAINT reject_blocked_run");
+    }
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    try {
+      await expireWaitingApprovals();
+      expect(await waiting()).toHaveLength(0);
+    } finally { clock.mockRestore(); }
+  });
+
   it.each(["failed", "cancelled", "interrupted"] as const)("recovers a %s outcome atomically without duplicate errors", async status => {
     const run = await transition(status, 0);
     await db.update(schema.agentRuns).set({ error: "Synthetic run error" }).where(eq(schema.agentRuns.id, run.id));
@@ -144,6 +191,20 @@ describe("durable routine Inbox notifications (production hooks with migrated PG
     await Promise.all([reconcileRoutines(), reconcileRoutines()]);
     expect((await routine()).status).toBe("failed");
     expect(await inbox()).toMatchObject([{ kind: "routine_error", title: "Daily digest failed", body: deleted ? "Its conversation was deleted." : "The run was lost. Run the routine again." }]);
+  });
+
+  it("can recover a lost run behind a full batch of legacy approvals", async () => {
+    await db.delete(schema.agentRuns);
+    await db.delete(schema.routineRuns);
+    const base = { routineId: "routine", trigger: "manual" as const, conversationId: "chat", createdAt: new Date(Date.now() - 300_000) };
+    await db.insert(schema.routineRuns).values(Array.from({ length: 20 }, (_, i) => ({
+      ...base, id: `legacy-${i}`, status: "awaiting_approval" as const,
+    })));
+    await db.insert(schema.routineRuns).values({ ...base, id: "routine-run", status: "running" });
+
+    expect(await reconcileRoutines()).toBe(1);
+    expect((await routine()).status).toBe("failed");
+    expect(await inbox()).toMatchObject([{ kind: "routine_error", routineRunId: "routine-run" }]);
   });
 
   it("leaves a legacy approval without an agent run answerable", async () => {

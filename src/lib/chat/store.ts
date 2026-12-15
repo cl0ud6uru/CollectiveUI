@@ -5,6 +5,8 @@ import { jsonbSafe } from "@/lib/jsonb";
 import { conversations, messages, type Message } from "@/db/schema";
 
 export type MessageMeta = {
+  /** A copied transcript is historical context, regardless of who shared it. */
+  inheritedFromSharedChat?: boolean;
   voiceSessionId?: string;
   voiceFingerprint?: string;
   replyTo?: import("./reply").ReplyContext;
@@ -27,11 +29,13 @@ export type MessageMeta = {
 export type PortalUIMessage = UIMessage<MessageMeta>;
 
 export function rowToUIMessage(row: Message): PortalUIMessage {
+  const { groupReplyAttempt: _attempt, ...metadata } = row.metadata ?? {};
+  void _attempt;
   return {
     id: row.id,
     role: row.role,
     parts: row.parts as PortalUIMessage["parts"],
-    metadata: { ...(row.metadata as MessageMeta | null), createdAt: row.createdAt.getTime() },
+    metadata: { ...(metadata as MessageMeta), createdAt: row.createdAt.getTime() },
   };
 }
 
@@ -79,8 +83,8 @@ export function latestLeaf<T extends { id: string; parentId: string | null; crea
   }
 }
 
-/** Plain text used for full-text search and titles. */
-export function partsToText(parts: unknown[]): string {
+/** User-visible message text, including labels for attachments. */
+export function messageText(parts: unknown[]): string {
   return parts
     .map((p) => {
       const part = p as { type: string; text?: string; filename?: string };
@@ -89,8 +93,12 @@ export function partsToText(parts: unknown[]): string {
       return "";
     })
     .filter(Boolean)
-    .join("\n")
-    .slice(0, 100_000);
+    .join("\n");
+}
+
+/** Bounded text used for full-text search and titles. */
+export function partsToText(parts: unknown[]): string {
+  return messageText(parts).slice(0, 100_000);
 }
 
 export async function insertMessage(

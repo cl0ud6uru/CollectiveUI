@@ -14,7 +14,7 @@ const lesson: LearningView = {
   scope: "bot", status: "active", version: 1, canManage: true, updatedAt: new Date().toISOString(),
   content: { name: "Check group updates", description: "Assess a group", instructions: "Resolve then check", expectedOutput: "Report", boundaries: "Read only" }, verification: "Verified call",
 };
-const props = { botId: "bot", canEdit: true, webhookBase: "", skills: [], learned: [lesson], routines: [], runs: [], memories: [], activity: [] };
+const props = { botId: "bot", canEdit: true, ownsBot: true, webhookBase: "", skills: [], learned: [lesson], routines: [], runs: [], memories: [], activity: [] };
 describe("one skill catalog", () => {
   it("shows a learned skill in Skills without a misleading empty state or standalone Learning heading", () => {
     const html = renderToStaticMarkup(createElement(BotPanels, props));

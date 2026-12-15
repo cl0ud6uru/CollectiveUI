@@ -59,6 +59,74 @@ describe("voice bridge", () => {
     expect(bridge.hasUnsaved).toBe(false);
   });
 
+  it("retries only the unacknowledged chunks and saves every UTF-8 character across concurrent retries", async () => {
+    const utterance = "a".repeat(9999) + "🙂" + '漢字/"'.repeat(25000);
+    const acknowledged = new Map<string, string>();
+    const calls: string[] = [];
+    let failed = false;
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = String(init?.body);
+      expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(64000);
+      expect(init?.keepalive).toBe(true);
+      const batch = JSON.parse(body);
+      expect(batch.delegate).toBe(false);
+      const value = batch.fragments.map((f: { text: string }) => f.text).join("");
+      expect(value.isWellFormed()).toBe(true);
+      const previous = acknowledged.get(batch.batchId);
+      if (previous !== undefined) expect(value).toBe(previous);
+      acknowledged.set(batch.batchId, value);
+      calls.push(batch.batchId);
+      if (!failed && calls.length === 2) { failed = true; throw new Error("Lost acknowledgment"); }
+      return Response.json({ messageId: null, status: "saved" });
+    });
+    bridge = makeBridge({ ...options(), fetcher });
+    bridge.receive(input("long", utterance));
+    await expect(bridge.finish()).rejects.toThrow("Lost acknowledgment");
+    expect(bridge.hasUnsaved).toBe(true);
+    await Promise.all([bridge.flush(), bridge.flush()]);
+    expect(calls[1]).toBe(calls[2]);
+    expect(new Set(calls).size).toBe(calls.length - 1);
+    expect([...acknowledged.values()].join("")).toBe(utterance);
+    expect(bridge.hasUnsaved).toBe(false);
+  });
+
+  it("posts a long delegation whole and retries its identity over foreground transport after End", async () => {
+    const utterance = "語".repeat(40000);
+    const fetcher = vi.fn<typeof fetch>().mockRejectedValueOnce(new Error("Lost acknowledgment"))
+      .mockResolvedValueOnce(Response.json({ messageId: "existingReply", status: "queued" }));
+    bridge = makeBridge({ ...options(), fetcher });
+    bridge.receive(input("long", utterance)); bridge.receive(delegate());
+    await vi.advanceTimersByTimeAsync(800);
+    await bridge.finish();
+    const posts = fetcher.mock.calls.map(([, init]) => {
+      expect(init?.keepalive).toBe(false);
+      const batch = JSON.parse(String(init?.body));
+      expect(batch.fragments.map((f: {text: string}) => f.text).join("")).toBe(utterance);
+      return batch;
+    });
+    expect(posts).toHaveLength(2);
+    expect(posts[0].delegate).toBe(true);
+    expect(posts[1]).toEqual({ ...posts[0], delegate: false });
+  });
+
+  it("saves a delegation over the bot request limit without executing a partial instruction", async () => {
+    const utterance = "大".repeat(360000);
+    const chunks: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      const batch = JSON.parse(String(init?.body));
+      expect(batch.delegate).toBe(false);
+      chunks.push(batch.fragments.map((f: { text: string }) => f.text).join(""));
+      return Response.json({ messageId: null, status: "saved" });
+    });
+    const o = options();
+    bridge = makeBridge({ ...o, fetcher });
+    bridge.receive(input("long", utterance)); bridge.receive(delegate());
+    await vi.advanceTimersByTimeAsync(800);
+    expect(chunks.join("")).toBe(utterance);
+    expect(o.notice).toHaveBeenCalledWith(expect.stringContaining("Ask a shorter question"));
+    expect(bridge.hasUnsaved).toBe(false);
+  });
+
   it("opens approval cards and never submits an approval on spoken yes", async () => {
     const o = options(); bridge = makeBridge(o);
     const fetch = vi.fn(async (_url: string, init?: RequestInit) => Response.json(init?.method === "POST" ? { messageId: "reply01" } : { status: "waiting", text: "" }));

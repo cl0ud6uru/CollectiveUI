@@ -58,8 +58,13 @@ run("local factors on a disposable database", () => {
   it("activates only verified pending TOTP, supplies hashed recovery codes and revokes old sessions/tickets", async () => {
     const staleTicket = (await beginPasswordLogin("mfa-fixture", password, headers, binding)).ticket!;
     const pending = await beginTotp(actor, await proof("add-totp")); secret = pending.secret;
+    // A pre-rotation proof can already have been taken when the worker scans pending enrollments.
+    vi.stubEnv("ENCRYPTION_KEYS", `next:${Buffer.alloc(32, 72).toString("base64")}`);
+    vi.stubEnv("ENCRYPTION_PRIMARY_KID", "next");
     const activationCode = await generate({ secret });
     const activated = await finishTotp(actor, pending.flow, activationCode); codes = activated.codes!;
+    vi.stubEnv("ENCRYPTION_KEY", "");
+    expect((await db.select().from(localSecurity).where(eq(localSecurity.userId, actor.id)))[0].totpSecretEnc).toMatch(/^v2\.next\./);
     expect(codes).toHaveLength(10); expect(activated.signOut).toBe(true);
     expect(await sessionState(actor.id, actor.sessionVersion, "local")).toBeNull();
     await expect(consumeLoginTicket(staleTicket, binding)).rejects.toThrow();
@@ -109,6 +114,9 @@ run("local factors on a disposable database", () => {
     actor.sessionVersion++; actor.sessionId = randomToken();
     expect(await authenticateLocal("mfa-fixture", replacement, headers)).toBeNull();
     await db.update(localCredentials).set({ mustChangePassword: true }).where(eq(localCredentials.userId, actor.id));
+    const reused = await reauthenticatePassword(actor, "password", replacement, codes.shift()!, true, headers);
+    await expect(manageSecurity(actor, "password", reused.proof!, replacement)).rejects.toThrow();
+    expect(await sessionState(actor.id, actor.sessionVersion, "local")).toEqual({ mustChangePassword: true });
     const p = await reauthenticatePassword(actor, "password", replacement, codes.shift()!, true, headers);
     await manageSecurity(actor, "password", p.proof!, password);
     actor.sessionVersion++; actor.sessionId = randomToken();

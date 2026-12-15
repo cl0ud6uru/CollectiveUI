@@ -2,8 +2,8 @@ import { isCodexApp } from '@/lib/codex/target';
 import { NativeRunBudgetError } from "@/lib/llm/run-budget-policy";
 import { nativeBudgetApplies } from "@/lib/llm/run-budget-store";
 import { InvalidToolApprovalSignatureError } from "ai";
-import { convertToModelMessages, createUIMessageStream, isStepCount, streamText, toUIMessageStream, type UIMessageChunk } from "ai";
-import { eq } from "drizzle-orm";
+import { convertToModelMessages, createUIMessageStream, toUIMessageStream, type UIMessageChunk } from "ai";
+import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { conversations, type AiApp, type Bot, type Conversation } from "@/db/schema";
 import type { Principal } from "@/lib/auth/groups";
@@ -20,7 +20,7 @@ import { buildInstructionSections, toModelInstructions } from "./instructions";
 import { memoryEnabled, selectMemories } from "./memory";
 import { hasPendingApproval, persistAssistantTurn, type PersistTurnInput } from "./persist";
 import { resolveAttachmentsForModel } from "./prepare";
-import { compactModelContext, resolveContextBudget } from "./context-budget";
+import { streamAgentReply } from "./model-loop";
 import { scrubForeignOpenAIMetadata } from "./replay";
 import { buildToolset } from "./toolset";
 import { slashInvokedSkill } from "./skill-lookup";
@@ -104,10 +104,10 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
   const authority = delegated ? await delegatedAuthorityBinding(ctx, true) : null;
   const toolset = await buildToolset(ctx);
   let contextNotice: string | undefined;
-  let omittedContextTurns = 0;
   let notifyContextNotice: ((message: string) => void) | undefined;
   let sentContextNotice: string | undefined;
   const authorizeDispatch = async () => {
+    if (appAction) await (await import("@/lib/mcp/apps")).appActionModelMessage(principal, conversation.id, appAction);
     if (!delegated) return;
     await delegated.authorize();
     if (authority !== await delegatedAuthorityBinding(ctx))
@@ -194,52 +194,28 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
     // Sealed reasoning is only replayed to the app, model and account that produced it (see replay.ts).
     const modelHistory = scrubForeignOpenAIMetadata(withFiles, { appId: app.id, providerKind: app.provider, model: app.model, replayKey });
     const messages = await convertToModelMessages(appResult ? [...modelHistory, appResult] : modelHistory, { tools: toolset.tools, ignoreIncompleteToolCalls: true });
-    const contextBudget = resolveContextBudget(app.contextWindowTokens, app.maxTokens);
     const instructions = toModelInstructions(sections, capabilities.instructionStyle);
     const maxSteps = native ? native.maxSteps - native.stepsUsed : bot ? Math.min(bot.maxSteps, toolSettings.maxStepsCap) : 1;
-    const result = streamText({
-      model,
-      // UI conversion below records only the safe correlated diagnostic.
-      onError: () => {},
-      instructions,
-      messages,
-      tools: appAction ? {} : toolset.tools,
-      ...(appAction ? { toolChoice: 'none' as const } : {}),
-      toolApproval: toolset.approval,
-      experimental_toolApprovalSecret: toolApprovalSecret(delegated && nativeEligible
+    const { result, stream } = streamAgentReply({
+      app, model, messages, instructions, native,
+      // Preserve the output converters for history above. The confirmation itself
+      // gets a single model request without executable tools or hosted search.
+      toolset: appAction ? { ...toolset, tools: {}, nativeSearch: undefined } : toolset,
+      maxSteps: appAction ? 1 : maxSteps,
+      answerOnly: !!appAction,
+      approvalSecret: toolApprovalSecret(delegated && nativeEligible
         ? `${toolset.approvalSigningBinding ?? ""}:${delegated.task.id}:${opts.run!.id}:${authority}` : toolset.approvalSigningBinding),
-      stopWhen: [isStepCount(maxSteps), () => !!native?.taskIds.length],
-      ...(native ? { onStepEnd: () => { native.stepsUsed++; } } : {}),
-      temperature: app.temperature ?? undefined,
-      maxOutputTokens: contextBudget.outputReserveTokens,
-      timeout: toolset.timeout,
       abortSignal: opts.abortSignal,
-      ...(toolset.nativeSearch ? { maxRetries: 0 } : {}),
-      ...(delegated ? { maxRetries: 0 } : {}),
-      // Compose context management with delegated re-authorization and the existing first-step tool visibility.
-      // prepareStep runs before every model request, including every tool continuation.
-      prepareStep: async ({ stepNumber, messages: stepMessages }) => {
-        if (appAction) await (await import('@/lib/mcp/apps')).appActionModelMessage(principal, conversation.id, appAction);
-        await authorizeDispatch();
-        const bounded = await compactModelContext(stepMessages, {
-          inputBudgetTokens: contextBudget.inputBudgetTokens,
-          instructions,
-          tools: appAction ? {} : toolset.tools,
-          omittedTurnsBefore: omittedContextTurns,
-        });
-        omittedContextTurns = bounded.omittedTurns;
-        contextNotice = bounded.notice;
-        if (contextNotice) notifyContextNotice?.(contextNotice);
-        return {
-          messages: bounded.messages,
-          instructions: bounded.instructions,
-          ...(!appAction && !delegated && firstTools ? { activeTools: stepNumber === 0 ? firstTools : Object.keys(toolset.tools) } : {}),
-        };
+      firstTools: delegated || appAction ? undefined : firstTools,
+      authorizeDispatch: delegated || appAction ? authorizeDispatch : undefined,
+      onNotice: message => {
+        contextNotice = message;
+        notifyContextNotice?.(message);
       },
     });
-    return { result, userText, billing, replayKey };
+    return { result, stream, userText, billing, replayKey };
   };
-  const { result, userText, billing, replayKey } = await start().catch(async (err) => {
+  const { result, stream: modelStream, userText, billing, replayKey } = await start().catch(async (err) => {
     await toolset.close();
     throw err;
   });
@@ -301,14 +277,16 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
                   return fallback;
                 })
               : fallback;
-            await db.update(conversations).set({ title }).where(eq(conversations.id, conversation.id));
-            writer.write({ type: "data-title", data: { title }, transient: true });
+            const [renamed] = await db.update(conversations).set({ title })
+              .where(and(eq(conversations.id, conversation.id), eq(conversations.title, "New chat")))
+              .returning({ id: conversations.id });
+            if (renamed) writer.write({ type: "data-title", data: { title }, transient: true });
           })()
         : Promise.resolve();
 
       writer.merge(
         toUIMessageStream<typeof toolset.tools, PortalUIMessage>({
-          stream: result.stream,
+          stream: modelStream,
           tools: toolset.tools,
           sendReasoning: true,
           sendSources: true,

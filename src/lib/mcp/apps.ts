@@ -8,7 +8,7 @@ import { mcpTools } from '@/lib/agent/tools/mcp';
 import type { Principal } from '@/lib/auth/groups';
 import { getOwnedConversation, getUsableBot, HttpError } from '@/lib/authz';
 import { activeServiceGrants } from '@/lib/bots/service';
-import { decrypt, encrypt, sha256Hex } from '@/lib/crypto';
+import { AAD, decrypt, encrypt, sha256Hex } from '@/lib/crypto';
 import { newId } from '@/lib/ids';
 import { getSetting } from '@/lib/settings';
 import { audit } from '@/lib/audit';
@@ -23,8 +23,6 @@ import { canonicalJson, toolHash } from './snapshot';
 import { authorizeDelegatedApp } from './delegated-apps';
 
 type Payload = Pick<AppView, 'html' | 'resourceHash' | 'input' | 'result' | 'compatibility' | 'sandboxUrl'>;
-const aad = (id: string) => `mcp_app_instances.payload_enc|${id}`;
-const resultAad = (id: string) => `mcp_app_actions.result_enc|${id}`;
 const unavailable = () => new HttpError(403, 'This widget is expired or its permissions changed. Start a new chat turn.');
 
 /** No cookies, credentials or app server code may be hosted on this origin. Fail closed when unconfigured. */
@@ -60,7 +58,7 @@ export async function captureMcpApp(opts: { ctx: AgentCtx; binding: string; serv
     await db.insert(mcpAppInstances).values({ id, userId: ctx.principal.user.id, conversationId: ctx.conversationId,
       botId: ctx.bot.id, serverId: server.id, toolName: def.name, definitionHash: toolHash(def), binding: opts.binding,
       sessionVersion: ctx.principal.user.sessionVersion, runId: ctx.usage?.runId,
-      payloadEnc: encrypt(JSON.stringify(payload), aad(id)), expiresAt: new Date(Date.now() + 86400000) });
+      payloadEnc: encrypt(JSON.stringify(payload), AAD.mcpAppPayload(id)), expiresAt: new Date(Date.now() + 86400000) });
     return { ...model, _mcpApp: id };
   } catch {
     // A bad/missing resource cannot erase a successful tool result or expose its private metadata.
@@ -86,7 +84,7 @@ async function context(p: Principal, id: string) {
   if (!def || toolHash(def) !== instance.definitionHash || !appResource(def)) throw unavailable();
   const ctx: AgentCtx = { principal: p, bot, app, conversationId: conv.id, depth: 0, background: false, toolSettings,
     usage: { pending: [], runId: instance.runId ?? undefined } };
-  const payload: Payload = JSON.parse(decrypt(instance.payloadEnc, aad(instance.id)));
+  const payload: Payload = JSON.parse(decrypt(instance.payloadEnc, AAD.mcpAppPayload(instance.id)));
   if (payload.sandboxUrl !== mcpAppSandboxUrl()) throw unavailable();
   await authorizeMcpInvocation(ctx, instance.binding, server, def, payload.input);
   return { instance, ctx, server, def, payload, sourceConversationId };
@@ -137,7 +135,7 @@ function actionReply(row: typeof mcpAppActions.$inferSelect, c: AppContext): App
   return { id: row.id, status: row.status, tool: row.toolName, input: row.input,
     sourceConversationId: c.sourceConversationId,
     notify: offeredTools(c.server).find(t => t.name === row.toolName)?.annotations?.readOnlyHint !== true,
-    ...(row.resultEnc ? { result: JSON.parse(decrypt(row.resultEnc, resultAad(row.id))) } : {}) };
+    ...(row.resultEnc ? { result: JSON.parse(decrypt(row.resultEnc, AAD.mcpAppResult(row.id))) } : {}) };
 }
 
 /** One immutable id per UI request. Even an uncertain call cannot be dispatched again by retry/reload. */
@@ -184,7 +182,7 @@ async function executeAction(c: AppContext, row: typeof mcpAppActions.$inferSele
     await authorizeMcpInvocation(c.ctx, c.instance.binding, c.server, target, row.input);
     if (result && typeof result === 'object' && 'isError' in result && result.isError === true) status = 'error';
   } catch { status = 'error'; result = { isError: true, content: [{ type: 'text', text: 'The widget tool failed or its permissions changed. The request will not be retried automatically.' }] }; }
-  const [saved] = await db.update(mcpAppActions).set({ status, resultEnc: encrypt(JSON.stringify(result), resultAad(row.id)) }).where(and(eq(mcpAppActions.id, row.id), eq(mcpAppActions.status, 'running'))).returning();
+  const [saved] = await db.update(mcpAppActions).set({ status, resultEnc: encrypt(JSON.stringify(result), AAD.mcpAppResult(row.id)) }).where(and(eq(mcpAppActions.id, row.id), eq(mcpAppActions.status, 'running'))).returning();
   await audit(c.ctx.principal.user.id, `mcp.app.${status}`, c.server.id, { instance: c.instance.id, action: row.id, tool: row.toolName });
   return actionReply(saved ?? row, c);
 }

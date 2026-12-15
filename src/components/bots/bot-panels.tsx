@@ -26,7 +26,7 @@ type Skill = {
   expectedOutput: string | null;
   boundaries: string | null;
   version: number;
-  mine: boolean;
+  canEdit: boolean;
 };
 
 const TABS = ["Skills", "Routines", "Memory", "Activity"] as const;
@@ -48,7 +48,7 @@ function StatusPill({ status }: { status: string }) {
   return <span className={cn("rounded-full px-2 py-0.5 text-xs", color)}>{status.replace(/_/g, " ")}</span>;
 }
 
-function SkillDialog({ skill, botId, onClose }: { skill: Partial<Skill> | null; botId: string; onClose: () => void }) {
+function SkillDialog({ skill, botId, ownsBot, onClose }: { skill: Partial<Skill> | null; botId: string; ownsBot: boolean; onClose: () => void }) {
   const router = useRouter();
   const [s, setS] = useState<Partial<Skill>>(skill ?? {});
   const [pending, start] = useTransition();
@@ -71,10 +71,10 @@ function SkillDialog({ skill, botId, onClose }: { skill: Partial<Skill> | null; 
           <Field label="Boundaries">
             <Textarea rows={2} value={s.boundaries ?? ""} onChange={(e) => setS({ ...s, boundaries: e.target.value })} />
           </Field>
-          <label className="flex items-center gap-2 text-sm">
+          {ownsBot && <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={s.botId === null} onChange={(e) => setS({ ...s, botId: e.target.checked ? null : botId })} />
             Share with all my bots
-          </label>
+          </label>}
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={onClose}>
               Cancel
@@ -114,6 +114,7 @@ function SkillDialog({ skill, botId, onClose }: { skill: Partial<Skill> | null; 
 export function BotPanels({
   botId,
   canEdit,
+  ownsBot,
   serviceMode = false,
   native = false,
   webhookBase,
@@ -126,6 +127,7 @@ export function BotPanels({
 }: {
   botId: string;
   canEdit: boolean;
+  ownsBot: boolean;
   serviceMode?: boolean;
   native?: boolean;
   webhookBase: string;
@@ -172,7 +174,7 @@ export function BotPanels({
                 </div>
                 <div className="text-sm text-muted">{s.description}</div>
               </div>
-              {s.mine && (
+              {s.canEdit && (
                 <div className="flex gap-1">
                   <button onClick={() => setEditSkill(s)} className="rounded-lg p-1.5 text-muted hover:bg-hover" aria-label="Edit skill">
                     <Pencil className="h-4 w-4" />
@@ -199,7 +201,7 @@ export function BotPanels({
               <Plus className="h-4 w-4" /> New skill
             </Button>
           )}
-          <SkillDialog key={editSkill?.id ?? (editSkill ? "new" : "none")} skill={editSkill} botId={botId} onClose={() => setEditSkill(null)} />
+          <SkillDialog key={editSkill?.id ?? (editSkill ? "new" : "none")} skill={editSkill} botId={botId} ownsBot={ownsBot} onClose={() => setEditSkill(null)} />
         </div>
       )}
 

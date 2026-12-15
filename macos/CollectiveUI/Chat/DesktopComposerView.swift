@@ -1,10 +1,12 @@
 import SwiftUI
+import CollectiveKit
 
 @MainActor
 struct DesktopComposerView: View {
     @Environment(DesktopWorkspace.self) private var workspace
     @Bindable var model: ChatModel
     @FocusState private var isFocused: Bool
+    @State private var showingCommands = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -51,8 +53,18 @@ struct DesktopComposerView: View {
                             }
                         }
                     HStack {
-                        Text("Enter to send · ⇧Enter for a new line")
+                        commandButton
+                        if model.isExecutingCommand {
+                            ProgressView("Running command…")
+                                .controlSize(.small)
+                                .accessibilityIdentifier("chat.commandProgress")
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                Text("Enter to send · ⇧Enter for a new line")
+                                Text("Enter to send")
+                            }
                             .font(.caption).foregroundStyle(PortalTheme.muted)
+                        }
                         Spacer(minLength: 8)
                         if model.isStreaming {
                             Button(model.isStopping ? "Stopping reply" : "Stop reply", systemImage: "stop.fill", action: model.stop)
@@ -90,7 +102,96 @@ struct DesktopComposerView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private var commandButton: some View {
+        Button("Commands", systemImage: "command") { showingCommands = true }
+            .fixedSize()
+            .keyboardShortcut("/")
+            .disabled(model.target == nil || model.isExecutingCommand)
+            .help("Insert a command or skill into your draft (⌘/)")
+            .accessibilityIdentifier("chat.commands")
+            .popover(isPresented: $showingCommands, arrowEdge: .top) {
+                DesktopCommandPicker(model: model, insert: insertCommand)
+            }
+    }
+
+    private func insertCommand(_ command: ComposerCommand) {
+        guard workspace.chat === model, !model.isExecutingCommand, model.commands.contains(command) else { return }
+        model.composerText = ComposerCommands.inserting(command.value, into: model.composerText)
+        showingCommands = false
+        isFocused = true
+    }
+
     private var placeholder: String {
         model.target?.kind == "bot" ? "Message \(model.assistantName)" : "Ask anything"
+    }
+}
+
+@MainActor
+private struct DesktopCommandPicker: View {
+    let model: ChatModel
+    let insert: (ComposerCommand) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @FocusState private var filterFocused: Bool
+
+    var body: some View {
+        let commands = model.commands
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = commands.filter {
+            term.isEmpty || $0.value.localizedStandardContains(term) ||
+                (!term.hasPrefix("/") && $0.description.localizedStandardContains(term))
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            if commands.isEmpty {
+                Text("No commands are available in this chat.")
+            } else {
+                TextField("Filter commands and skills", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($filterFocused)
+                    .onAppear { filterFocused = true }
+                    .onSubmit { if let command = matches.first { insert(command) } }
+                if matches.isEmpty {
+                    Text("No matching commands or skills.").foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            section(model.target?.hermes == true ? "Hermes controls" : "Commands",
+                                    options: matches.filter { !$0.isSkill })
+                            section("Skills for this bot", options: matches.filter(\.isSkill))
+                        }
+                    }
+                    .frame(maxHeight: 260)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Divider()
+                Text("Return adds the first match to your draft.").font(.caption).foregroundStyle(.secondary)
+            }
+            if let warning = model.commandCatalog?.capabilityWarning {
+                Text(warning).font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
+        .onExitCommand { dismiss() }
+    }
+
+    @ViewBuilder
+    private func section(_ title: LocalizedStringKey, options: [ComposerCommand]) -> some View {
+        if !options.isEmpty {
+            Text(title).font(.subheadline.bold()).foregroundStyle(.secondary).padding(.top, 4)
+            ForEach(options) { command in
+                Button { insert(command) } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(command.value).monospaced()
+                        Text(command.description).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("command.insert." + command.value)
+            }
+        }
     }
 }

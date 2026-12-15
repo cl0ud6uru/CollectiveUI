@@ -50,7 +50,7 @@ export function TargetPicker({
           <ChevronDown className="h-4 w-4 shrink-0 text-subtle" />
         </button>
       </MenuTrigger>
-      <MenuContent className="w-[320px] max-w-[calc(100vw-2rem)]" align="start">
+      <MenuContent className="max-h-[var(--radix-dropdown-menu-content-available-height)] w-[320px] max-w-[calc(100vw-2rem)] overflow-y-auto overscroll-contain wrap-anywhere" align="start">
         {apps.length > 0 && <MenuLabel>Models</MenuLabel>}
         {apps.map((a) => (
           <MenuItem key={a.id} onSelect={() => onChange(a)} className="items-start py-2.5">

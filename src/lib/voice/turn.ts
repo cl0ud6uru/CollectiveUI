@@ -10,10 +10,11 @@ import { lockUserRuns } from "@/lib/runs/lock";
 import { activeRunOf, runOfMessage, RunBusyError } from "@/lib/runs/state";
 import { startRun } from "@/lib/runs/store";
 import { targetFor } from "./target";
-import { orderedFragments, type VoiceFragment } from "./policy";
+import { orderedFragments } from "./policy";
 import { parseHermesInput } from "@/lib/chat/hermes-commands";
 
-export type VoiceBatch = { conversationId: string; batchId: string; sessionId: string; fragments: VoiceFragment[]; delegate: boolean };
+import type { VoiceBatch } from "./batches";
+export type { VoiceBatch } from "./batches";
 const identity = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 
 export async function commitVoiceBatch(p: Principal, input: VoiceBatch) {
