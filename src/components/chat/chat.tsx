@@ -63,6 +63,7 @@ type RequestAdmission = {
   responseReceived: boolean;
   succeeded: boolean;
   messageId?: string;
+  groupReplyUnsaved?: boolean;
   body?: Record<string, unknown>;
 };
 
@@ -304,6 +305,11 @@ export function Chat({
         upsertConversation({ id: conversationId, title: (part.data as { title: string }).title });
       } else if (part.type === "data-notice") {
         toast.warning((part.data as { message: string }).message);
+      } else if (part.type === "data-group-reply-unsaved") {
+        const admission = requestAdmission.current;
+        if (admission && admission.messageId === (part.data as { promptId: string }).promptId) {
+          admission.groupReplyUnsaved = true;
+        }
       }
     },
     onFinish: () => upsertConversation({ id: conversationId, updatedAt: new Date().toISOString() }),
@@ -384,9 +390,11 @@ export function Chat({
   const keepCurrentBranch = () => setStored(tree);
 
   const branches = useMemo(() => indexMessageBranches(tree.values()), [tree]);
-  const failedMessage = messages.at(-1);
-  // A partial assistant reply already proves the prompt was admitted. Keep its normal quote and regenerate actions.
-  const retryAdmission = status === "error" && failedAdmission?.kind === "message" &&
+  // For a failed save, check the original prompt before retrying, even if the
+  // unsaved reply is visible. Ordinary partial replies keep their usual actions.
+  const unsavedGroupReply = status === "error" && target?.kind === "group" && failedAdmission?.groupReplyUnsaved;
+  const failedMessage = messages.at(unsavedGroupReply && messages.at(-1)?.role === "assistant" ? -2 : -1);
+  const retryAdmission = status === "error" && failedAdmission && (failedAdmission.kind === "message" || unsavedGroupReply) &&
     failedMessage?.role === "user" && failedMessage.id === failedAdmission.messageId ? failedAdmission : null;
   const savedGroupPrompt = status === "ready" && target?.kind === "group" && failedMessage?.role === "user"
     && stored.has(failedMessage.id) && !branches.siblings(failedMessage.id).some(child => tree.get(child.id)?.message.role === "assistant");
@@ -725,7 +733,7 @@ export function Chat({
         setMessages(pathTo(rows, savedGroupReply?.id ?? snapshot.initialLeafId).map(row => row.message));
         clearError();
         if (snapshot.resume) await resumeStream();
-        else if (!snapshot.run && !savedGroupReply && snapshot.initialLeafId === failedMessage.id) {
+        else if (retryAdmission?.kind !== "regenerate" && !snapshot.run && !savedGroupReply && snapshot.initialLeafId === failedMessage.id) {
           if (target?.kind === "group") {
             // Group replies run inside the request. Ask the server to reclaim the prompt only if its owner has settled.
             await sendMessage({ ...failedMessage, messageId: failedMessage.id }, { body: { ...requestBody, recoverGroupReply: true } });
@@ -734,7 +742,7 @@ export function Chat({
             await regenerate({ messageId: failedMessage.id, body: requestBody });
           }
         }
-      } else if (retryAdmission) {
+      } else if (retryAdmission && !unsavedGroupReply) {
         await sendMessage({ ...failedMessage, messageId: failedMessage.id }, { body: requestBody });
       } else {
         throw new Error("The saved group prompt changed. Reload this conversation.");
@@ -1040,14 +1048,14 @@ export function Chat({
                 {error && status === "error" && (
                   <div role="alert" className="rounded-2xl border border-danger/30 bg-danger/5 p-3 text-sm text-danger">
                     {errorText(error)}{" "}
-                    {retryAdmission && target?.kind === "group" && <span>If the reply was lost, retrying may repeat tool actions already completed by the group. </span>}
+                    {retryAdmission && target?.kind === "group" && !unsavedGroupReply && <span>If the reply was lost, retrying may repeat tool actions already completed by the group. </span>}
                     {/Connected accounts/.test(errorText(error)) && (
                       <Link href="/settings?tab=connected-accounts" className="mr-2 underline">
                         Open settings
                       </Link>
                     )}
                     <button disabled={unavailable || searchPending || checkingRetry || confirmingAppAction || stopState !== "idle"} className="underline disabled:opacity-50" onClick={() => void retryReply()}>
-                      Retry
+                      {retryAdmission?.kind === "regenerate" ? "Reload saved reply" : "Retry"}
                     </button>
                   </div>
                 )}

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 
 const input = (page: Page) => page.getByLabel('Message', { exact: true });
 const state = async (page: Page) => (await page.request.get('/fixture/state')).json();
@@ -346,39 +346,79 @@ test('an expired native approval shows its saved denial after a rejected continu
   expect(attempts).toBe(1);
 });
 
-test('a saved group prompt can recover after the original request settles', async ({ page }) => {
+function failGroupSave(route: Route, promptId: string) {
+  const events = [
+    { type: 'start', messageId: 'unsaved' }, { type: 'text-start', id: 'text' },
+    { type: 'text-delta', id: 'text', delta: 'Unsaved reply' }, { type: 'text-end', id: 'text' },
+    { type: 'data-group-reply-unsaved', transient: true, data: { promptId } },
+    { type: 'error', errorText: 'Could not save this group reply. Retrying may repeat tool actions.' },
+  ];
+  return route.fulfill({ contentType: 'text/event-stream',
+    body: events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n' });
+}
+
+test('a failed group regeneration can restore the saved answer without repeating the request', async ({ page }) => {
   await open(page, '?group');
-  let prompt: { id: string; role: string; parts: unknown[] };
-  const requests: { message: typeof prompt; recoverGroupReply?: boolean }[] = [];
-  await page.route('**/api/chat/synthetic-group', route => route.fulfill({ json: {
-    initialRows: [{ id: prompt.id, parentId: null, createdAt: 1, feedback: null, message: prompt }],
-    initialLeafId: prompt.id, run: null, resume: false,
-  } }));
-  await configure(page, { send: 'accept' });
-  await page.route('**/api/chat', async route => {
-    const body = route.request().postDataJSON();
-    requests.push(body);
-    if (requests.length === 1) { prompt = body.message; await route.abort('connectionreset'); return; }
-    if (requests.length === 2) {
-      await route.fulfill({ status: 409, json: { error: 'The group reply is still in progress. Retry to check again.' } });
-      return;
-    }
-    await route.continue();
+  let posts = 0;
+  await page.route('**/api/chat', route => {
+    posts++;
+    return failGroupSave(route, route.request().postDataJSON().parentId);
   });
-  await input(page).fill('Recover my group reply');
-  await input(page).press('Enter');
-  const retry = page.getByRole('button', { name: 'Retry', exact: true });
-  await expect(retry).toBeVisible();
+  await page.getByRole('button', { name: 'Regenerate', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Could not save this group reply');
   await input(page).fill('Next draft');
-  await retry.click();
-  await expect(page.getByRole('alert')).toContainText('still in progress');
-  await retry.click();
-  await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
-  expect(requests.map(body => body.message.id)).toEqual([prompt!.id, prompt!.id, prompt!.id]);
-  expect(requests.map(body => body.recoverGroupReply)).toEqual([undefined, true, true]);
-  await expect(page.getByText('Recover my group reply', { exact: true })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Reload saved reply' }).click();
+  await expect(page.getByText('Writer', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('Unsaved reply', { exact: true })).toHaveCount(0);
   await expect(input(page)).toHaveValue('Next draft');
+  expect(posts).toBe(1);
 });
+
+for (const failure of ['connection loss', 'failed reply save']) {
+  test(`a saved group prompt can recover after ${failure}`, async ({ page }) => {
+    await open(page, '?group');
+    let prompt: { id: string; role: string; parts: unknown[] };
+    const requests: { message: typeof prompt; recoverGroupReply?: boolean }[] = [];
+    await page.route('**/api/chat/synthetic-group', route => route.fulfill({ json: {
+      initialRows: [{ id: prompt.id, parentId: null, createdAt: 1, feedback: null, message: prompt }],
+      initialLeafId: prompt.id, run: null, resume: false,
+    } }));
+    await configure(page, { send: 'accept' });
+    await page.route('**/api/chat', async route => {
+      const body = route.request().postDataJSON();
+      requests.push(body);
+      if (requests.length === 1) {
+        prompt = body.message;
+        if (failure === 'connection loss') return route.abort('connectionreset');
+        return failGroupSave(route, prompt.id);
+      }
+      if (requests.length === 2) {
+        await route.fulfill({ status: 409, json: { error: 'The group reply is still in progress. Retry to check again.' } });
+        return;
+      }
+      await route.continue();
+    });
+    await input(page).fill('Recover my group reply');
+    await input(page).press('Enter');
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible();
+    if (failure === 'failed reply save') {
+      await expect(page.getByRole('alert')).toContainText('Could not save this group reply');
+      await expect(page.getByText('Unsaved reply', { exact: true })).toBeVisible();
+    }
+    await input(page).fill('Next draft');
+    await retry.click();
+    await expect(page.getByRole('alert')).toContainText('still in progress');
+    await retry.click();
+    await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+    expect(requests.map(body => body.message.id)).toEqual([prompt!.id, prompt!.id, prompt!.id]);
+    expect(requests.map(body => body.recoverGroupReply)).toEqual([undefined, true, true]);
+    await expect(page.getByText('Recover my group reply', { exact: true })).toHaveCount(1);
+    await expect(page.getByText('Unsaved reply', { exact: true })).toHaveCount(0);
+    await expect(input(page)).toHaveValue('Next draft');
+  });
+}
 
 test('search changes after a rejected first prompt update the saved conversation', async ({ page }) => {
   const patches: unknown[] = [];

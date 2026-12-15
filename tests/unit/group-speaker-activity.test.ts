@@ -6,7 +6,8 @@ import { z } from "zod";
 import { finishPart, text } from "./helpers/run-streams";
 const f = vi.hoisted(() => ({ active: new Set<string>(), observed: [] as string[][], model: null as unknown,
   build: vi.fn(), close: vi.fn(), controller: null as AbortController | null }));
-vi.mock("@/db", () => ({ db: { transaction: async () => undefined } }));
+// Speaker orchestration assumes the assembled reply was saved. The stream completion tests exercise the real transaction.
+vi.mock("@/db", () => ({ db: { transaction: async () => true } }));
 vi.mock("@/lib/runs/host", () => ({ runHost: () => ({ instanceId: "synthetic-host" }) }));
 vi.mock("@/lib/chat/group-bot-work", () => ({ beginGroupBotWork: async ({ botId }: { botId: string }) => {
   f.active.add(botId); return async () => { f.active.delete(botId); };
