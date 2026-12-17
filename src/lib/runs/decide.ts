@@ -1,4 +1,4 @@
-import type { AbortKind, AgentRunStatus } from "./types";
+import type { AbortKind, AgentRunStatus, RunHandle } from "./types";
 
 /** Stored error text is shown as is: keep it to a readable length. */
 const MAX_ERROR = 500;
@@ -21,6 +21,11 @@ export function decideFinal(i: { abort?: AbortKind; error?: string; pendingAppro
   if (i.error) return "failed";
   if (i.pendingTasks) return "waiting_tasks";
   return i.pendingApproval ? "waiting" : "succeeded";
+}
+
+/** A stale answer fails the local segment but must not cancel someone else's work. An explicit Stop still wins. */
+export function shouldStopProviderRun(status: AgentRunStatus, handle: RunHandle) {
+  return status !== "succeeded" && status !== "waiting" && !(status === "failed" && handle.hermesApprovalStale);
 }
 
 /** The user-facing error text stored for a failed/interrupted segment (redacted, short). */

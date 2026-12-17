@@ -193,6 +193,27 @@ final class StreamReducerTests: XCTestCase {
         XCTAssertEqual(continuation.message.plainText, "Done.")
     }
 
+    func testHermesApprovalReplacesPreviewAndSurvivesReplay() {
+        var reducer = UIMessageStreamReducer(messageId: "assistant")
+        _ = apply(&reducer, [
+            #"{"type":"tool-input-available","toolCallId":"hc_demo_1","toolName":"hermes__terminal","dynamic":true,"input":{"preview":"printf …"}}"#,
+            #"{"type":"tool-input-available","toolCallId":"hc_demo_1","toolName":"hermes__terminal","dynamic":true,"input":{"command":"printf test","reason":"Review this command"}}"#,
+            #"{"type":"tool-approval-request","approvalId":"hermes.run_demo.prompt-A.hc_demo_1","toolCallId":"hc_demo_1"}"#,
+            #"{"type":"finish"}"#,
+        ])
+        XCTAssertEqual(reducer.message.toolParts.count, 1)
+        XCTAssertEqual(reducer.message.pendingApprovals.first?.input?["command"], .string("printf test"))
+        XCTAssertEqual(reducer.message.pendingApprovals.first?.approval?.id, "hermes.run_demo.prompt-A.hc_demo_1")
+
+        var continuation = UIMessageStreamReducer(continuing: reducer.message)
+        _ = apply(&continuation, [
+            #"{"type":"tool-approval-response","approvalId":"hermes.run_demo.prompt-A.hc_demo_1","approved":false}"#,
+            #"{"type":"tool-output-denied","toolCallId":"hc_demo_1"}"#,
+        ])
+        XCTAssertTrue(continuation.message.pendingApprovals.isEmpty)
+        XCTAssertEqual(continuation.message.toolParts.first?.phase, .denied)
+    }
+
     func testDeniedTool() {
         var reducer = UIMessageStreamReducer(messageId: "m")
         _ = apply(&reducer, [

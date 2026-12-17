@@ -36,9 +36,12 @@ export type HermesRunStatus = {
   runtime?: { provider?: string; model?: string };
   error?: string;
   approval?: HermesEvent;
+  execution_generation?: number;
+  pending_controls?: Record<string, unknown>[];
 };
 
-export type HermesErrorCode = "unreachable" | "unauthorized" | "profile_missing" | "busy" | "not_found" | "rejected" | "server" | "protocol" | "run_failed";
+export type HermesErrorCode = "unreachable" | "unauthorized" | "profile_missing" | "busy" | "not_found" | "rejected" | "server" | "protocol" | "run_failed"
+  | "invalid_approval" | "stale_approval" | "approval_unconfirmed";
 
 const MESSAGES: Record<HermesErrorCode, string> = {
   unreachable: "The Hermes server isn't reachable right now. Try again in a moment.",
@@ -49,6 +52,9 @@ const MESSAGES: Record<HermesErrorCode, string> = {
   rejected: "Hermes refused the request.",
   server: "Hermes hit an error.",
   protocol: "Hermes sent a reply the portal couldn't read.",
+  invalid_approval: "Hermes sent an incomplete or conflicting approval request. No decision was sent.",
+  stale_approval: "This Hermes approval is stale, expired, or already answered. Check the run before starting another request.",
+  approval_unconfirmed: "The Hermes approval decision could not be confirmed. It was not retried. Check the run before repeating the command.",
   run_failed: "Hermes couldn't finish:",
 };
 
@@ -226,15 +232,28 @@ export async function* runEvents(t: HermesTarget, runId: string, opts: { signal?
   }
 }
 
-/** "resolved", or "not_pending" when Hermes already settled it (timed out, answered elsewhere, run stopped). */
-export async function answerApproval(t: HermesTarget, runId: string, requestId: string, choice: "once" | "deny"): Promise<"resolved" | "not_pending"> {
-  const res = await call(t, `/v1/runs/${encodeURIComponent(runId)}/approval`, {
-    method: "POST",
-    body: JSON.stringify({ choice, request_id: requestId }),
-  });
-  if (res.status === 409 || res.status === 404) return "not_pending";
-  await json(res);
-  return "resolved";
+/** A decision is never retried, including when the server might have committed it before losing the reply. */
+export async function answerApproval(t: HermesTarget, runId: string, requestId: string, choice: "once" | "deny", generation?: number): Promise<void> {
+  try {
+    const res = await call(t, `/v1/runs/${encodeURIComponent(runId)}/approval`, {
+      method: "POST",
+      body: JSON.stringify({ choice, request_id: requestId, execution_generation: generation }),
+    });
+    if (res.status === 409 || res.status === 404) throw new HermesError("stale_approval", res.status);
+    const ack = await json<Record<string, unknown>>(res);
+    if (ack?.status === "already_resolved" || ack?.resolved === 0) throw new HermesError("stale_approval", 409);
+    // Older gateways return a count, Local Hermes a status, and authority runs echo the prompt ID.
+    const resolved = generation !== undefined
+      ? ack?.status === "resolved" && ack.prompt_id === requestId
+      : ack?.status === "resolved" || (ack?.status === undefined && ack?.resolved === 1);
+    if (!resolved || (ack.resolved !== undefined && ack.resolved !== 1) ||
+        (ack.run_id !== undefined && ack.run_id !== runId) || (ack.choice !== undefined && ack.choice !== choice) ||
+        (ack.request_id !== undefined && ack.request_id !== requestId) || (ack.prompt_id !== undefined && ack.prompt_id !== requestId) ||
+        (ack.execution_generation !== undefined && ack.execution_generation !== generation)) throw new HermesError("approval_unconfirmed");
+  } catch (err) {
+    if (err instanceof HermesError && (err.code === "stale_approval" || err.code === "unauthorized" || err.code === "rejected")) throw err;
+    throw new HermesError("approval_unconfirmed");
+  }
 }
 
 /** Asks Hermes to stop the run; a run that already ended is fine. */

@@ -13,6 +13,7 @@ import { newId } from "@/lib/ids";
 import { nativeErrorText } from "@/lib/llm/native-errors";
 import { generateTitle, newUsageScope, resolveModel, utilityApp, type BillingSource } from "@/lib/llm";
 import { assertNativeContinuationBudget } from "@/lib/runs/native-budget";
+import { continueHermesStep } from "@/lib/runs/replay";
 import type { ResumeState, RunHandle } from "@/lib/runs/types";
 import { HttpError } from "@/lib/authz";
 import { getSetting } from "@/lib/settings";
@@ -284,7 +285,7 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
           })()
         : Promise.resolve();
 
-      writer.merge(
+      writer.merge(continueHermesStep(
         toUIMessageStream<typeof toolset.tools, PortalUIMessage>({
           stream: modelStream,
           tools: toolset.tools,
@@ -305,7 +306,8 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
             return undefined;
           },
         }),
-      );
+        opts.run?.resumeState?.hermes,
+      ));
       await titlePromise;
     },
     onEnd: async ({ responseMessage, isContinuation, outcome }) => {

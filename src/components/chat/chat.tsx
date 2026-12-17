@@ -9,7 +9,8 @@ import { indexMessageBranches } from "@/lib/chat/branches";
 import { chatSendFetch } from "@/lib/chat/send-fetch";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
-import { isToolUIPart, lastAssistantMessageIsCompleteWithApprovalResponses } from "ai";
+import { isToolUIPart } from "ai";
+import { readyForApprovalContinuation } from "@/lib/agent/approval-merge";
 import { toast } from "sonner";
 import { ArrowDown, Eye, Menu as MenuIcon, Monitor, PanelRightClose, PanelRightOpen, SquarePen } from "lucide-react";
 import { grantToolForBot, setConversationLeaf, setMessageFeedback } from "@/app/(chat)/actions";
@@ -299,7 +300,7 @@ export function Chat({
     resume: resumeOnMount,
     transport,
     generateId: () => newId(),
-    sendAutomaticallyWhen: (options) => !unavailable && !searchPendingRef.current && !stopTarget.current && lastAssistantMessageIsCompleteWithApprovalResponses(options),
+    sendAutomaticallyWhen: (options) => !unavailable && !searchPendingRef.current && !stopTarget.current && readyForApprovalContinuation(options),
     onData: (part) => {
       if (part.type === "data-title") {
         upsertConversation({ id: conversationId, title: (part.data as { title: string }).title });

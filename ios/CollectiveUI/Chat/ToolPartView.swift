@@ -74,6 +74,10 @@ struct ToolPartView: View {
 
             if isExpanded {
                 details
+            } else if isAwaitingApproval, part.toolName.hasPrefix("hermes__"), let input = part.input {
+                // Review the full redacted command before deciding, even when the step is collapsed.
+                Text(input["command"]?.stringValue ?? input.prettyPrinted())
+                    .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
             }
 
             if isAwaitingApproval {
@@ -192,7 +196,8 @@ struct ToolPartView: View {
     @ViewBuilder
     private var details: some View {
         if let input = part.input {
-            DetailBlock(title: "Input", text: ToolPartView.truncate(input.prettyPrinted()))
+            let reviewingCommand = isAwaitingApproval && part.toolName.hasPrefix("hermes__")
+            DetailBlock(title: "Input", text: reviewingCommand ? input.prettyPrinted() : ToolPartView.truncate(input.prettyPrinted()))
         } else if let inputText = part.inputText, !inputText.isEmpty {
             DetailBlock(title: "Input", text: ToolPartView.truncate(inputText))
         }
@@ -223,7 +228,7 @@ struct ToolPartView: View {
                     Button {
                         answer(approved: true)
                     } label: {
-                        Label("Approve", systemImage: "checkmark")
+                        Label(part.toolName.hasPrefix("hermes__") ? "Approve once" : "Approve", systemImage: "checkmark")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
