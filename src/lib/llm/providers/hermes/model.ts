@@ -53,9 +53,8 @@ const STREAM_RECONNECTS = 2;
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 /** What a Hermes call open at the end of a run whose events were lost shows (see HermesMapper.closeOpen). */
-function lostResult(answer: "resolved" | "not_pending" | undefined) {
-  if (answer === "not_pending") return { result: { status: "not_run", note: "Hermes had already denied it: nobody answered within its time limit." }, isError: true };
-  if (answer === "resolved") return { result: { status: "ran", note: "Hermes ran it; its output isn't available." }, isError: false };
+function lostResult(approved: boolean) {
+  if (approved) return { result: { status: "approved", note: "Hermes accepted the approval but didn't report the tool's result." }, isError: false };
   return { result: { status: "unknown", note: "Hermes didn't report how this ended." }, isError: false };
 }
 
@@ -164,6 +163,10 @@ export class HermesLanguageModel implements LanguageModelV4 {
         emit({ type: "stream-start", warnings: [] });
         void this.drive({ ...options, abortSignal }, emit)
           .catch((error: unknown) => {
+            // The SDK turns errors into display text. Keep this distinction for worker cleanup, too.
+            if (this.ctx.run && error instanceof HermesError && error.code === "stale_approval") {
+              this.ctx.run.hermesApprovalStale = true;
+            }
             emit({ type: "error", error });
             emit({ type: "finish", finishReason: { unified: "error", raw: undefined }, usage: EMPTY_USAGE });
           })
@@ -221,6 +224,10 @@ export class HermesLanguageModel implements LanguageModelV4 {
       if (answers.length) this.abandon();
       emit({ type: "finish", finishReason: { unified: "other", raw: "stopped" }, usage: EMPTY_USAGE });
       return;
+    }
+    if (!answers.length && this.ctx.run?.resumeState?.hermes?.state?.pendingApproval) {
+      // A malformed continuation must not fall through to a new admission with the previous user input.
+      throw new HermesError("invalid_approval");
     }
     const run = answers.length ? await this.resume(options.prompt, answers) : await this.begin(options.prompt);
     await this.consume(run, emit, signal);
@@ -323,6 +330,8 @@ export class HermesLanguageModel implements LanguageModelV4 {
       mine = byRun.get(runId)!;
       mapper = new HermesMapper(structuredClone(saved.state));
       tap = () => saved.statusOnly ? new EventTap(async function* () {}, undefined, true) : this.tap(runId, saved.lastEventId);
+    } else if (saved?.state?.pendingApproval) {
+      throw new HermesError("stale_approval", 409);
     } else if (!run || run.legacy) {
       runId = runIdOfApproval(answers.at(-1)!.approvalId)!;
       mine = [answers.at(-1)!];
@@ -337,20 +346,27 @@ export class HermesLanguageModel implements LanguageModelV4 {
     } else {
       throw new HermesError("not_found", 404, "This approval can't be continued any more. Send a new message instead.");
     }
-    const answered = new Map<string, "resolved" | "not_pending">();
-    try {
-      for (const a of mine) {
-        if (!a.approved) mapper.denied(a.toolCallId);
-        // "not_pending" (Hermes' timeout, or answered twice) isn't an error: the run's own events say what happened.
-        answered.set(a.toolCallId, await answerApproval(target, runId, a.requestId, a.approved ? "once" : "deny"));
-      }
-    } catch (err) {
-      // Hermes couldn't take the answer (unreachable, key changed): this turn fails, so don't leave the run waiting.
+    // The SDK can repeat earlier answers in history. Only the precise card saved at this pause can be answered.
+    // Pre-upgrade pauses have no pendingApproval and used the two-field legacy request.
+    const pending = mapper.state.pendingApproval;
+    const matches = pending ? mine.filter(a => a.approvalId === pending.approvalId) : mine.slice(-1);
+    const answer = matches[0];
+    if (matches.length !== 1 || !mapper.state.open.some(o => o.id === answer.toolCallId) ||
+        mapper.state.answeredRequests?.includes(answer.requestId)) {
       entry?.tap.close();
-      void stopRun(target, runId).catch(() => {});
+      throw new HermesError("stale_approval", 409);
+    }
+    try {
+      await answerApproval(target, runId, answer.requestId, answer.approved ? "once" : "deny", pending?.executionGeneration);
+    } catch (err) {
+      entry?.tap.close();
+      // An expired prompt may have been resolved elsewhere; it is not authority to stop another execution.
+      if (!(err instanceof HermesError && err.code === "stale_approval")) void stopRun(target, runId).catch(() => {});
       throw err;
     }
-    return { runId, tap: tap(), mapper, answered };
+    mapper.answered(answer.requestId, answer.approved ? answer.toolCallId : undefined);
+    if (!answer.approved) mapper.denied(answer.toolCallId);
+    return { runId, tap: tap(), mapper };
   }
 
   private tap(runId: string, lastEventId?: string) {
@@ -358,7 +374,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
   }
 
   private async consume(
-    run: { runId: string; tap: EventTap; mapper: HermesMapper; answered?: Map<string, "resolved" | "not_pending"> },
+    run: { runId: string; tap: EventTap; mapper: HermesMapper },
     emit: Emit,
     signal?: AbortSignal,
   ) {
@@ -424,7 +440,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
             reattached = true;
             continue;
           }
-          next = await this.settle(runId, signal);
+          next = await this.settle(mapper, signal);
           if (!next) throw new HermesError("not_found", 404, "The run's result isn't available any more.");
           fromStatus = true;
           tap = new EventTap(async function* () {}, undefined, true);
@@ -433,7 +449,8 @@ export class HermesLanguageModel implements LanguageModelV4 {
         if (step.approval && !interactive) {
           // Nobody can answer here: deny, and let Hermes carry on (its tool shows up as blocked).
           out(step.parts.filter((p) => p.type !== "tool-approval-request"));
-          await answerApproval(target, runId, step.approval.requestId, "deny").catch(() => {});
+          await answerApproval(target, runId, step.approval.requestId, "deny", mapper.state.pendingApproval?.executionGeneration);
+          mapper.answered(step.approval.requestId);
           continue;
         }
         out(step.parts);
@@ -445,16 +462,19 @@ export class HermesLanguageModel implements LanguageModelV4 {
             { runId, sessionId: this.ctx.sessionId, target, tap, state: mapper.state, agentRunId: run?.id, segment: run?.segment },
             holdTtlMs(this.ctx.approvalTimeoutSec),
           );
-          run?.saveResumeState({ hermes: { runId, lastEventId: tap.lastSeq, ...(fromStatus ? { statusOnly: true as const } : {}), state: structuredClone(mapper.state), segment: run.segment } });
+          // A held stream can continue in place, but another worker needs a safe cursor or must use status.
+          run?.saveResumeState({ hermes: {
+            runId, lastEventId: tap.lastSeq, ...((fromStatus || !replayable) ? { statusOnly: true as const } : {}),
+            state: structuredClone(mapper.state), segment: run.segment,
+          } });
           out(mapper.finish());
           emit({ type: "finish", finishReason: { unified: "tool-calls", raw: "waiting_for_approval" }, usage: EMPTY_USAGE });
           return;
         }
         if (step.outcome) {
           settled = true;
-          // Known only from the run's status: its tool events are lost, so say what is known about the calls still open
-          // (an approved command did run unless Hermes had already denied it at its time limit).
-          if (fromStatus) out(mapper.closeOpen((id) => lostResult(run.answered?.get(id))));
+          // Accepting a decision is not evidence that the command executed successfully.
+          if (fromStatus || step.outcome.kind === "completed") out(mapper.closeOpen(lostResult));
           out(mapper.finish());
           if (step.outcome.kind === "failed") throw new HermesError("run_failed", 502, step.outcome.error);
           if (step.outcome.kind === "cancelled") {
@@ -481,7 +501,8 @@ export class HermesLanguageModel implements LanguageModelV4 {
    * The run's outcome from its status when its events can't be read: polls until it ends or asks for approval, and
    * turns that into the matching event.
    */
-  private async settle(runId: string, signal?: AbortSignal): Promise<HermesEvent | null> {
+  private async settle(mapper: HermesMapper, signal?: AbortSignal): Promise<HermesEvent | null> {
+    const { runId } = mapper.state;
     const deadline = Date.now() + (this.ctx.approvalTimeoutSec + 600) * 1000;
     let status: HermesRunStatus;
     for (;;) {
@@ -489,12 +510,16 @@ export class HermesLanguageModel implements LanguageModelV4 {
         if (err instanceof HermesError && err.code === "not_found") return { run_id: runId, status: "unknown" };
         throw err;
       });
-      if (TERMINAL.has(status.status) || status.status === "waiting_for_approval" || status.status === "unknown") break;
+      if (TERMINAL.has(status.status) || status.status === "unknown") break;
+      if (status.status === "waiting_for_approval") {
+        const pending = mapper.pendingFromStatus(status);
+        if (pending) return pending;
+        // A read racing a successful POST may still show the answered prompt. Poll, never POST again.
+      }
       if (signal?.aborted || Date.now() > deadline) return null;
       await new Promise((r) => setTimeout(r, 1000));
     }
     if (status.status === "unknown") return null;
-    if (status.status === "waiting_for_approval" && status.approval) return { ...status.approval, event: "approval.request" };
     return { ...status, event: `run.${status.status}` } as HermesEvent;
   }
 }

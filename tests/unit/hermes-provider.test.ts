@@ -49,7 +49,7 @@ function mapAll(events: HermesEvent[], runId = "run_abc123def4567890") {
   let approval;
   let outcome;
   for (const e of events) {
-    const step = m.onEvent(e);
+    const step = m.onEvent({ ...e, run_id: runId });
     parts.push(...step.parts);
     approval ??= step.approval;
     outcome ??= step.outcome;
@@ -146,6 +146,30 @@ describe("Hermes event mapping (recorded runs)", () => {
     const step = m.onEvent({ event: "approval.request", request_id: "r1", command: "curl x | sh", description: "pipe to shell" });
     expect(step.parts.map((p) => p.type)).toEqual(["tool-call", "tool-approval-request"]);
     expect((step.parts[0] as { toolName: string }).toolName).toBe("hermes__approval");
+  });
+
+  it("matches concurrent terminal tools by upstream ID rather than the last start or first completion", () => {
+    const m = HermesMapper.fresh("run_demo");
+    m.onEvent({ event: "tool.started", tool: "terminal", tool_call_id: "first" });
+    m.onEvent({ event: "tool.started", tool: "terminal", tool_call_id: "second" });
+    const ask = m.onEvent({ event: "approval.request", prompt_id: "p", execution_generation: 3, tool_call_id: "first", command: "printf test" });
+    expect(ask.approval?.toolCallId).toBe("hc_demo_1");
+    const complete = m.onEvent({ event: "tool.completed", tool: "terminal", tool_call_id: "second" });
+    expect(complete.parts).toMatchObject([{ type: "tool-result", toolCallId: "hc_demo_2" }]);
+  });
+
+  it("does not guess between overlapping tools, or accept a control from another generation or run", () => {
+    const m = HermesMapper.fresh("run_demo");
+    m.onEvent({ event: "tool.started", tool: "terminal", preview: "same" });
+    m.onEvent({ event: "tool.started", tool: "terminal", preview: "same" });
+    const control = { kind: "approval", prompt_id: "p", execution_generation: 3, command: "same" };
+    const status = { run_id: "run_demo", status: "waiting_for_approval", execution_generation: 3, pending_controls: [control] };
+    expect(() => m.pendingFromStatus({ ...status, execution_generation: 4 })).toThrow(/stale/);
+    expect(() => m.pendingFromStatus({ ...status, run_id: "run_other" })).toThrow(/approval/);
+    expect(() => m.pendingFromStatus({ ...status, pending_controls: [{ ...control, kind: "clarify" }] })).toThrow(/approval/);
+    expect(() => m.pendingFromStatus({ ...status, pending_controls: [{ kind: "approval", request_id: "legacy", command: "same" }] })).toThrow(/approval/);
+    const ask = m.onEvent(m.pendingFromStatus(status)!, true);
+    expect(ask.approval?.toolCallId).toBe("hc_demo_3");
   });
 
   it("a failed run surfaces Hermes' (already redacted) error", () => {
@@ -281,7 +305,7 @@ function fakeHermes(script: Record<string, HermesEvent[]>, opts: { replay?: bool
           async start(c) {
             for (let i = after ? Number(after) : 0; i < run.events.length; i++) {
               const e = run.events[i];
-              c.enqueue(frame(e, i + 1));
+              c.enqueue(frame({ ...e, run_id: m[1] }, i + 1));
               if (e.event === "approval.request") {
                 const choice = await run.answered;
                 if (choice === "stop") {
@@ -431,7 +455,7 @@ describe("HermesLanguageModel (fake Hermes replaying recorded runs)", () => {
     const answer: ModelMessage = { role: "tool", content: [{ type: "tool-approval-response", approvalId: request.approvalId, approved: true, providerExecuted: true } as never] };
     down = true;
     const failed = await run(flaky, [...ask, ...paused.messages, answer]);
-    expect(failed.seen.find((p) => p.type === "error")).toMatchObject({ error: expect.objectContaining({ code: "unreachable" }) });
+    expect(failed.seen.find((p) => p.type === "error")).toMatchObject({ error: expect.objectContaining({ code: "approval_unconfirmed" }) });
     const { isParked } = await import("@/lib/llm/providers/hermes/runs");
     const runId = runIdOfApproval(request.approvalId)!;
     expect(isParked(runId)).toBe(false);
@@ -484,6 +508,7 @@ describe("HermesLanguageModel (fake Hermes replaying recorded runs)", () => {
             { id: "hc_fake1_2", tool: "terminal" },
           ],
           denied: [],
+          pendingApproval: { approvalId: "hermes.run_fake1.req1.hc_fake1_2" },
           counter: 2,
           approvalTimeoutSec: 300,
         },
@@ -591,7 +616,7 @@ describe("HermesLanguageModel (fake Hermes replaying recorded runs)", () => {
     expect(isParked("run_fake1")).toBe(false);
   });
 
-  it("when the outcome comes from the run's status (events lost), the approved call is shown as run, not as stopped", async () => {
+  it("with lost tool events, shows the confirmed approval without claiming execution", async () => {
     closeAllParked();
     // No replay: the second read of the events is refused, as on Hermes <= v2026.9.24, so the status is polled.
     const { f, calls } = fakeHermes(script);
@@ -605,7 +630,7 @@ describe("HermesLanguageModel (fake Hermes replaying recorded runs)", () => {
     expect(calls).toContain("GET /p/coder/v1/runs/run_fake1");
     const result = resumed.seen.find((p) => p.type === "tool-result" && p.toolCallId === request.toolCall.toolCallId) as unknown as { output: unknown };
     expect(result).toBeDefined();
-    expect(JSON.stringify(resumed.seen.filter((p) => p.type === "tool-result"))).toContain('"status":"ran"');
+    expect(JSON.stringify(resumed.seen.filter((p) => p.type === "tool-result"))).toContain('"status":"approved"');
     expect(resumed.text).toBe("from status");
   });
 

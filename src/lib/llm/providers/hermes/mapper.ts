@@ -3,20 +3,24 @@
  * Hermes gateway). Hermes runs its tools itself, so tool calls are provider-executed and dynamic, named
  * `hermes__<tool>`, and a flagged command becomes a provider-side approval request on that tool's own call.
  *
- * Hermes tool events carry no call id: started/completed are paired first-in-first-out per tool name.
+ * Older Hermes tool events carry no call id: those completions are paired first-in-first-out per tool name.
  */
 import type { LanguageModelV4StreamPart, LanguageModelV4Usage } from "@ai-sdk/provider";
-import type { HermesEvent } from "./client";
+import { HermesError, type HermesEvent, type HermesRunStatus } from "./client";
 
 export const HERMES_TOOL_PREFIX = "hermes__";
 
 /** What must survive while a turn waits for someone to answer an approval (kept with the parked run). */
 export type MapperState = {
   runId: string;
-  /** Tool calls started and not yet completed, oldest first. */
-  open: { id: string; tool: string; upstreamId?: string }[];
+  /** Open calls, oldest first. Only unclaimed tool starts retain a preview for matching across pauses. */
+  open: { id: string; tool: string; upstreamId?: string; preview?: string; approved?: true }[];
   /** Calls whose approval was denied: the SDK already closed them, so their tool.completed is dropped. */
   denied: string[];
+  /** The one decision expected at this pause. Generation is server state, never taken from the client. */
+  pendingApproval?: { approvalId: string; executionGeneration?: number };
+  /** Replayed prompts can have new SSE sequence numbers or linger in status snapshots. */
+  answeredRequests?: string[];
   counter: number;
   /** Hermes' approval timeout, shown on the approval card. */
   approvalTimeoutSec?: number;
@@ -49,6 +53,25 @@ export const runIdOfApproval = (id: string) => /^hermes\.(run_[A-Za-z0-9]+)\./.e
 const toolName = (tool: string) => `${HERMES_TOOL_PREFIX}${tool.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 50) || "tool"}`;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+const upstreamId = (e: HermesEvent) => str(e.tool_call_id) || str(e.tool_id);
+
+/** Authority prompts and legacy requests have different wire names, but use the same portal approval ID. */
+function approvalRequest(e: HermesEvent, runId: string) {
+  const requestId = str(e.prompt_id ?? e.request_id);
+  const generation = num(e.execution_generation);
+  if ((e.run_id !== undefined && e.run_id !== runId) || (e.kind !== undefined && e.kind !== "approval") ||
+      (e.request_id !== undefined && e.request_id !== requestId) || !/^[A-Za-z0-9_-]{1,256}$/.test(requestId) ||
+      (e.tool_id !== undefined && e.tool_call_id !== undefined && e.tool_id !== e.tool_call_id) ||
+      (e.choices !== undefined && (!Array.isArray(e.choices) || !e.choices.includes("once") || !e.choices.includes("deny")))) {
+    throw new HermesError("invalid_approval");
+  }
+  if (e.prompt_id !== undefined || e.execution_generation !== undefined) {
+    if (e.prompt_id !== requestId || generation === undefined || !Number.isSafeInteger(generation) || generation < 0) {
+      throw new HermesError("invalid_approval");
+    }
+  }
+  return { requestId, generation };
+}
 
 export function usageFrom(raw: unknown): LanguageModelV4Usage {
   const u = (raw ?? {}) as Record<string, unknown>;
@@ -143,6 +166,28 @@ export class HermesMapper {
     if (!this.state.denied.includes(toolCallId)) this.state.denied.push(toolCallId);
   }
 
+  answered(requestId: string, approvedCall?: string) {
+    const call = this.state.open.find(o => o.id === approvedCall);
+    if (call) call.approved = true;
+    (this.state.answeredRequests ??= []).push(requestId);
+    delete this.state.pendingApproval;
+  }
+
+  /** Take one unanswered prompt per segment. A later snapshot can contain both old and new prompts. */
+  pendingFromStatus(status: HermesRunStatus): HermesEvent | undefined {
+    if (status.run_id !== undefined && status.run_id !== this.state.runId) throw new HermesError("invalid_approval");
+    const controls = Array.isArray(status.pending_controls) ? status.pending_controls.filter(c => c?.kind === "approval") : [];
+    if (controls.some(control => !control.prompt_id)) throw new HermesError("invalid_approval");
+    if (!controls.length && status.approval) controls.push(status.approval);
+    if (!controls.length) throw new HermesError("invalid_approval");
+    for (const control of controls) {
+      const event = { ...control, event: "approval.request" };
+      const { requestId, generation } = approvalRequest(event, this.state.runId);
+      if (status.execution_generation !== undefined && generation !== status.execution_generation) throw new HermesError("stale_approval", 409);
+      if (!this.state.answeredRequests?.includes(requestId)) return event;
+    }
+  }
+
   onEvent(e: HermesEvent, fromStatus = false): Step {
     const parts: LanguageModelV4StreamPart[] = e.event === "approval.request" ? [] : this.flushHeld();
     switch (e.event) {
@@ -165,7 +210,7 @@ export class HermesMapper {
       case "tool.started": {
         const id = this.nextId();
         const tool = str(e.tool) || "tool";
-        this.state.open.push({ id, tool, ...(str(e.tool_id) ? { upstreamId: str(e.tool_id) } : {}) });
+        this.state.open.push({ id, tool, preview: str(e.preview), ...(upstreamId(e) ? { upstreamId: upstreamId(e) } : {}) });
         // Held briefly: if Hermes flags it, the call is shown with the approval reason (see HermesModel).
         this.held = { id, tool, preview: str(e.preview) };
         this.streamedText = "";
@@ -173,7 +218,8 @@ export class HermesMapper {
       }
       case "tool.completed": {
         const tool = str(e.tool) || "tool";
-        const i = this.state.open.findIndex((o) => str(e.tool_id) ? o.upstreamId === e.tool_id : o.tool === tool);
+        const upstream = upstreamId(e);
+        const i = this.state.open.findIndex((o) => upstream ? o.upstreamId === upstream : o.tool === tool);
         if (i < 0) break;
         const [{ id }] = this.state.open.splice(i, 1);
         if (this.state.denied.includes(id)) break;
@@ -200,38 +246,31 @@ export class HermesMapper {
         break;
       }
       case "approval.request": {
-        const requestId = str(e.request_id);
+        const { requestId, generation } = approvalRequest(e, this.state.runId);
+        if (this.state.answeredRequests?.includes(requestId)) break;
         const command = str(e.command);
+        // A preview may be abbreviated or belong to a different command lost in a stream gap.
+        if (!command.trim()) throw new HermesError("invalid_approval");
         const reason = str(e.description) || str(e.pattern_key);
-        const expires = this.state.approvalTimeoutSec ? { expires_in_s: this.state.approvalTimeoutSec } : {};
-        let target = this.held;
-        if (str(e.tool_id)) {
-          const exact = this.state.open.find(o => o.upstreamId === e.tool_id);
-          if (!exact) break;
-          if (target && target.id !== exact.id) parts.push(...this.flushHeld());
-          target = this.held?.id === exact.id ? this.held : null;
-          if (!target) {
-            const approvalId = approvalIdFor(this.state.runId, requestId, exact.id);
-            parts.push({ type: "tool-approval-request", approvalId, toolCallId: exact.id });
-            return { parts, approval: { approvalId, requestId, toolCallId: exact.id, command, reason } };
-          }
+        const timeout = num(e.timeout_s) ?? this.state.approvalTimeoutSec;
+        const upstream = upstreamId(e);
+        const candidates = this.state.open.filter(o => o.preview !== undefined && (!upstream || o.upstreamId === upstream));
+        const matches = !upstream && (fromStatus || candidates.length > 1) ? candidates.filter(o => o.preview === command) : candidates;
+        // Never attach an uncorrelated prompt to the most recent of several concurrent calls.
+        let target = matches.length === 1 ? matches[0] : undefined;
+        if (!target) {
+          target = { id: this.nextId(), tool: "approval", ...(upstream ? { upstreamId: upstream } : {}) };
+          this.state.open.push(target);
         }
-        if (target) {
-          this.held = null;
-          this.toolCall(parts, target.id, target.tool, { command: command || target.preview, reason, ...expires });
-        } else {
-          const last = this.state.open.at(-1);
-          target = last ? { ...last, preview: "" } : null;
-          if (!target) {
-            // An approval for something that didn't announce itself: give it a call of its own.
-            const id = this.nextId();
-            this.state.open.push({ id, tool: "approval" });
-            target = { id, tool: "approval", preview: "" };
-            this.toolCall(parts, id, "approval", { command, reason, ...expires });
-          }
-        }
-        if (!requestId) break;
+
+        if (this.held?.id === target.id) this.held = null;
+        else parts.push(...this.flushHeld());
+        // A late prompt updates the preview in place (same toolCallId) with the actual redacted command.
+        this.toolCall(parts, target.id, target.tool, { command, reason, ...(timeout ? { expires_in_s: timeout } : {}) });
+        delete target.preview;
         const approvalId = approvalIdFor(this.state.runId, requestId, target.id);
+        if (!parseApprovalId(approvalId)) throw new HermesError("invalid_approval");
+        this.state.pendingApproval = { approvalId, executionGeneration: generation };
         parts.push({ type: "tool-approval-request", approvalId, toolCallId: target.id });
         return { parts, approval: { approvalId, requestId, toolCallId: target.id, command, reason } };
       }
@@ -268,14 +307,13 @@ export class HermesMapper {
   }
 
   /**
-   * Ends the calls still open when the run itself has ended without their tool.completed (its events were lost and the
-   * outcome came from the run's status): `resultFor` says what is known about each. Denied calls are already closed.
+   * Ends calls that lost their completion event or had no correlated start. Denied calls are already closed.
    */
-  closeOpen(resultFor: (toolCallId: string) => { result: Record<string, unknown>; isError: boolean }): LanguageModelV4StreamPart[] {
+  closeOpen(resultFor: (approved: boolean) => { result: Record<string, unknown>; isError: boolean }): LanguageModelV4StreamPart[] {
     const parts: LanguageModelV4StreamPart[] = [];
-    for (const { id, tool } of this.state.open.splice(0)) {
+    for (const { id, tool, approved } of this.state.open.splice(0)) {
       if (this.state.denied.includes(id)) continue;
-      const { result, isError } = resultFor(id);
+      const { result, isError } = resultFor(approved === true);
       this.endText(parts);
       parts.push({ type: "tool-result", toolCallId: id, toolName: toolName(tool), result: result as never, isError, dynamic: true });
     }

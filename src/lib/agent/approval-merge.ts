@@ -1,4 +1,18 @@
+import { lastAssistantMessageIsCompleteWithApprovalResponses, type UIMessage } from "ai";
+import { isHermesTool } from "./tool-names";
+
 type AnyPart = { type: string; toolCallId?: string; state?: string; approval?: Record<string, unknown> & { id?: string } };
+
+/** Hermes waits for a single decision even when another provider-executed tool is still running.
+ * Ignore only those previews for the SDK readiness check, never a pending approval or a client tool. */
+export function readyForApprovalContinuation({ messages }: { messages: UIMessage[] }) {
+  const last = messages.at(-1);
+  if (!last || !last.parts.some(p => p.type === "dynamic-tool" && p.providerExecuted && isHermesTool(p.toolName) &&
+      p.state === "approval-responded")) return lastAssistantMessageIsCompleteWithApprovalResponses({ messages });
+  const parts = last.parts.filter(p => !(p.type === "dynamic-tool" && p.providerExecuted && isHermesTool(p.toolName) &&
+    p.state === "input-available"));
+  return lastAssistantMessageIsCompleteWithApprovalResponses({ messages: [{ ...last, parts }] });
+}
 
 export type ApprovalDecision = { approved: boolean; reason?: string };
 

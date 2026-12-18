@@ -1,7 +1,22 @@
 import { readUIMessageStream, type UIMessageChunk } from "ai";
+import { isHermesTool } from "@/lib/agent/tool-names";
 import type { PortalUIMessage } from "@/lib/chat/store";
 import type { StoredEvent } from "./log";
-import type { AgentRunStatus } from "./types";
+import type { AgentRunStatus, ResumeState } from "./types";
+
+/** The SDK updates a tool input by ID only within the current UI step. A second prompt for a sibling
+ * preview continues that same Hermes step, even when a different worker serves the segment. */
+export function continueHermesStep<T extends { type: string }>(stream: ReadableStream<T>, saved?: ResumeState["hermes"]) {
+  if (!saved?.state?.open.some(call => call.preview !== undefined)) return stream;
+  let first = true;
+  return stream.pipeThrough(new TransformStream<T, T>({
+    transform(chunk, controller) {
+      if (first && chunk.type === "start-step") return;
+      if (first && chunk.type === "finish-step") { first = false; return; }
+      controller.enqueue(chunk);
+    },
+  }));
+}
 
 /** Per event: the chunk to send, null to skip it, or "end" to close the stream. Stateful (keeps the first start). */
 export type EventFilter = (e: StoredEvent) => UIMessageChunk | null | "end";
@@ -96,6 +111,7 @@ type ToolPartView = {
   type: string;
   toolCallId: string;
   toolName?: string;
+  providerExecuted?: boolean;
   state: string;
   input?: unknown;
   output?: unknown;
@@ -112,7 +128,8 @@ const INTERRUPTED = "Interrupted.";
 /**
  * Closes what a finished (or paused) run left open, as chunks for the log plus the equivalent message (the message is
  * what the SDK reducer makes of the run's chunks followed by these, so a replay shows exactly what was saved):
- * - approval-responded, approved, without output → output-error `stoppedText` ("Stopped before it ran.")
+ * - provider-executed Hermes previews and approved calls stay open while waiting on a sibling approval
+ * - otherwise approval-responded, approved, without output → output-error `stoppedText` ("Stopped before it ran.")
  * - approval-responded, denied → output-denied
  * - input-available / output-available with preliminary: true → output-error `stoppedText` or "Interrupted."
  * - input-streaming → output-error "Interrupted." with the input streamed so far (an output-error's input goes back
@@ -150,6 +167,9 @@ export function closeOpenParts(
     if (!isToolPart(part)) return;
     const p = part;
     const dynamic = p.type === "dynamic-tool";
+    // The provider is paused, not stopped: sibling calls can still get approvals and results on resume.
+    if (status === "waiting" && dynamic && p.providerExecuted && isHermesTool(p.toolName ?? "") &&
+        (p.state === "input-available" || (p.state === "approval-responded" && p.approval?.approved))) return;
     const toolCallId = p.toolCallId;
     const toError = (errorText: string) => {
       chunks.push({ type: "tool-output-error", toolCallId, errorText, ...(dynamic ? { dynamic: true } : {}) });

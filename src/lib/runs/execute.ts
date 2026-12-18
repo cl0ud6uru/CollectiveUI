@@ -19,7 +19,7 @@ import { HttpError } from "@/lib/authz";
 import { loadMessageRows, pathTo, rowToUIMessage, updateMessageParts, type PortalUIMessage } from "@/lib/chat/store";
 import { enqueueRun } from "@/lib/jobs";
 import { nativeErrorText } from "@/lib/llm/native-errors";
-import { decideFinal, finalErrorText } from "./decide";
+import { decideFinal, finalErrorText, shouldStopProviderRun } from "./decide";
 import { RunEventWriter } from "./events";
 import { nativeContinuationExhausted, NATIVE_BUDGET_EXHAUSTED } from "./native-budget";
 import { afterRunTransition } from "./hooks";
@@ -145,6 +145,8 @@ async function executeSegment(run: AgentRun, holder: string, ac: AbortController
 }
 async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortController, cfg: { background: boolean; timeoutMs: number },admitted:(value:ActiveTeamCandidateRun)=>void) {
   let saved: ResumeState | null = null;
+  const stoppedText = (status: AgentRunStatus) => status === "failed" && handle.hermesApprovalStale
+    ? "Approval expired or already answered. Check Hermes for the command's outcome." : STOPPED_MID_RUN;
   const handle: RunHandle = {
     id: run.id,
     holder,
@@ -175,7 +177,7 @@ async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortContro
     const status = decideFinal({ abort, error: turnError, pendingApproval, pendingTasks: !!turn.native?.taskIds.length });
     if (!status) return; // lease lost: whoever holds the run now saves it
     const error = finalErrorText({ abort, error: turnError, timeoutMs: cfg.timeoutMs });
-    const { message } = closeOpenParts(input.responseMessage, status, { endNote: endNoteFor(status, error), stoppedText: STOPPED_MID_RUN });
+    const { message } = closeOpenParts(input.responseMessage, status, { endNote: endNoteFor(status, error), stoppedText: stoppedText(status) });
     const closed: PersistTurnInput = { ...input, responseMessage: message };
     const fenced = await withRunFence(run.id, holder, (tx) => saveAssistantMessage(closed, tx, { leafOnlyFrom }));
     if (!fenced) {
@@ -250,7 +252,7 @@ async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortContro
   const closing: UIMessageChunk[] = closeOpenParts(o.produced, o.status, {
     openIds: writer.openStreamIds(),
     endNote: endNoteFor(o.status, o.error),
-    stoppedText: STOPPED_MID_RUN,
+    stoppedText: stoppedText(o.status),
   }).chunks;
   // Timeouts and shutdowns end with an abort chunk only: say why.
   if (o.error && !o.streamError) closing.push({ type: "error", errorText: o.error });
@@ -287,7 +289,7 @@ async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortContro
   });
   const done = settled?.value;
   if (!done) return;
-  if (done.run.status !== "succeeded" && done.run.status !== "waiting")
+  if (shouldStopProviderRun(done.run.status, handle))
     await stopProviderRun({ id: run.id, appId: run.appId, resumeState: saved ?? run.resumeState });
   await hooks(done.run, done.run.status, done.message, done.error);
 }

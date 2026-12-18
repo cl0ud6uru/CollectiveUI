@@ -42,7 +42,7 @@ struct DesktopToolView: View {
                           systemImage: decision.approved ? "checkmark" : "hand.raised")
                 } else {
                     HStack {
-                        Button("Approve", systemImage: "checkmark") {
+                        Button(part.toolName.hasPrefix("hermes__") ? "Approve once" : "Approve", systemImage: "checkmark") {
                             model.decide(approvalId: approval.id, approved: true, reason: nil, messageId: messageId)
                         }.buttonStyle(.borderedProminent).accessibilityIdentifier("approval.approve." + approval.id)
                         Button("Deny", systemImage: "hand.raised") { reason = ""; showDeny = true }

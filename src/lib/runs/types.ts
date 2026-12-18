@@ -75,6 +75,8 @@ export type RunHandle = {
   resumeState: ResumeState | null;
   /** Immutable admission snapshot; reused by every approval continuation. */
   hermes?: HermesRunContext;
+  /** Worker-local: this segment encountered an approval that may already have been answered elsewhere. */
+  hermesApprovalStale?: true;
   /** In-memory worker admission only; never serialized into resumable state or browser responses. */
   teamCandidate?: import('@/lib/hermes-team/candidate-startup').ActiveTeamCandidateRun;
   /** A provider calls this when its segment pauses; the executor stores it with the pause. */

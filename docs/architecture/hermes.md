@@ -60,20 +60,26 @@ H1; since P6 these turns run on it anyway (see "H1 as built").
    | `message.interim {text, already_streamed}` | text (skipped if already streamed) |
    | `reasoning.available {text}` | reasoning |
    | `tool.started {tool, preview}` | tool call `hermes__<tool>` (provider-executed, input `{preview}`) |
-   | `tool.completed {tool, duration, error, preview}` | tool result / tool error, paired FIFO per tool name (events carry no call id) |
+   | `tool.completed {tool, duration, error, preview}` | tool result / tool error, paired by `tool_call_id` or `tool_id`, otherwise FIFO per tool name |
    | `subagent.start` / `subagent.complete` | `hermes__delegate_task` call / result (goal, summary, tokens) |
-   | `approval.request {command, description, request_id, choices}` | tool call (if none open) + `tool-approval-request`, then the turn pauses |
+   | `approval.request {command, description, choices, …}` | `request_id` (legacy) or `prompt_id` + `execution_generation` (authority) → `tool-approval-request`, then the turn pauses |
    | `run.completed {output, usage, runtime}` | finish with usage (input, output, cache read/write tokens) |
    | `run.failed {error}` / `run.cancelled` / `run.interrupted` | error / abort |
 
 3. **Approve.** The approval id encodes `hermes.<run_id>.<request_id>.<tool_call_id>`. The existing card decides;
    the continuation request (already server-trusted and claimed under a row lock) reaches the provider as a
-   `tool-approval-response`, which posts `POST /v1/runs/{id}/approval {choice: "once" | "deny", request_id}` and
-   re-attaches to the event stream after the last seq. The portal never sends `session` or `always` (Hermes would add
+   `tool-approval-response`, which posts `POST /v1/runs/{id}/approval {choice: "once" | "deny", request_id}`.
+   For authority runs, `request_id` is the original `prompt_id`, and the POST also includes `execution_generation`
+   from the server-side pause, never from the client. This is independent of session approval mode. The portal
+   does not retry a decision after an uncertain response. Acknowledgement confirms the decision, not execution.
+   The portal never sends `session` or `always` (Hermes would add
    the command to the profile's allowlist for every user) and never offers "Always allow" for `hermes__*` tools.
    Hermes denies an unanswered approval after `approvals.timeout` (default 300 s); the card says so. If the event
    buffer has expired by the time someone answers (Hermes drops it 300 s after the run was created when nobody is
-   attached), the provider polls `GET /v1/runs/{id}` and shows the final output.
+   attached), the provider polls `GET /v1/runs/{id}`. While `waiting_for_approval`, it reads `approval` or
+   `pending_controls` of kind `approval`, one unanswered prompt per pause. Already answered IDs are skipped
+   across replay and worker restarts. A stale, expired or already resolved decision fails the local segment
+   without stopping an upstream command that someone else may have approved. Explicit Stop still cancels it.
 4. **Stop.** Stop cancels the portal run (P6), whose abort posts `POST /v1/runs/{id}/stop`.
 5. **Delegates and group chats** can't ask a person, so the provider answers Hermes approvals with `deny` itself and
    the run carries on. Routines pause into the Inbox like portal tools (since P6); Hermes still denies once its own
@@ -97,10 +103,14 @@ on the server) as "Hermes is busy", `401` as a key problem, `404 Unknown or unco
   the provider also saves `{runId, lastEventId, MapperState}` as the portal run's resume state: a continuation on
   another or restarted worker posts the answer, re-attaches with `Last-Event-ID` and keeps exact tool pairing (newer
   Hermes), or polls `GET /v1/runs/{id}` and shows the run's final output (v2026.9.24).
-- **The approval rides on the tool's own call.** `useChat` only sends the answer automatically when every tool part of
-  the step is settled, so the approval can't be a separate part next to an unfinished tool. The mapper holds each
+- **The approval rides on the tool's own call.** The mapper holds each
   `tool.started` for up to 400 ms (Hermes flags a command ~180 ms after starting it); if an `approval.request`
   follows, the call is shown with the command, Hermes' reason and the time limit, otherwise with its preview.
+  A late approval replaces the preview on the same card. After stream loss, only a matching ID or a unique
+  exact command can identify a preview. Ambiguous prompts use a separate card; a missing command fails closed.
+  Concurrent Hermes previews stay open across pauses. Their input updates continue the same SDK UI step, so
+  reconnects and live clients update the same card by ID. Web ignores these unfinished provider previews only
+  for the decision readiness check. Like iOS and macOS, it still requires an explicit answer to every pending card.
 - **Sessions:** `portal-<conversation>-<bot>` (so a Hermes bot in a group chat or delegation keeps its own session);
   memory scope `X-Hermes-Session-Key = portal-<sha256(app, user)>`. Direct chat admission now requires a previous
   approval to be answered or explicitly cancelled with `/stop` before a new message can start. The executor's
