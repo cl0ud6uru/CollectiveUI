@@ -239,6 +239,7 @@ describe("Hermes client", () => {
  */
 function fakeHermes(script: Record<string, HermesEvent[]>, opts: { replay?: boolean } = {}) {
   const calls: string[] = [];
+  const approvalBodies: unknown[] = [];
   const lastEventIds: (string | undefined)[] = [];
   const runs = new Map<string, { events: HermesEvent[]; answered: Promise<string>; answer: (c: string) => void; read: boolean; stopped: boolean }>();
   let n = 0;
@@ -261,7 +262,9 @@ function fakeHermes(script: Record<string, HermesEvent[]>, opts: { replay?: bool
     const run = m && runs.get(m[1]);
     if (!m || !run) return json(404, { error: { message: "Run not found" } });
     if (m[2] === "approval") {
-      run.answer(JSON.parse(String(init.body)).choice);
+      const body = JSON.parse(String(init.body));
+      approvalBodies.push(body);
+      run.answer(body.choice);
       return json(200, { resolved: 1 });
     }
     if (m[2] === "stop") {
@@ -303,7 +306,7 @@ function fakeHermes(script: Record<string, HermesEvent[]>, opts: { replay?: bool
     }
     return json(200, { run_id: m[1], status: run.stopped ? "cancelled" : "completed", output: "from status" });
   }) as unknown as typeof fetch;
-  return { f, calls, lastEventIds };
+  return { f, calls, approvalBodies, lastEventIds };
 }
 
 describe("HermesLanguageModel (fake Hermes replaying recorded runs)", () => {
@@ -374,6 +377,28 @@ describe("HermesLanguageModel (fake Hermes replaying recorded runs)", () => {
     expect(calls).toContain("POST /p/coder/v1/runs/run_fake1/approval");
     expect(resumed.seen.find((p) => p.type === "tool-result")).toMatchObject({ providerExecuted: true });
     expect(resumed.text).toContain("approved by the user");
+  });
+
+  it("surfaces a Hermes session approval and sends the exact prompt and execution generation", async () => {
+    const { f, calls, approvalBodies } = fakeHermes({ "Count rows": [
+      { event: "tool.started", tool: "execute_code", preview: "Count rows" },
+      { event: "approval.request", kind: "approval", prompt_id: "prompt-123", execution_generation: 7, choices: ["once", "deny"] },
+      { event: "tool.completed", tool: "execute_code", duration: 0.1 },
+      { event: "run.completed", output: "Three rows." },
+    ] });
+    const ask: ModelMessage[] = [{ role: "user", content: "Count rows" }];
+    const paused = await run(f, ask);
+    const request = paused.seen.find((p) => p.type === "tool-approval-request");
+    expect(request).toBeDefined();
+    const approvalId = String(request!.approvalId);
+    expect(parseApprovalId(approvalId)).toMatchObject({ requestId: "prompt-123", executionGeneration: 7 });
+    expect(approvalBodies).toEqual([]);
+    const resumed = await run(f, [...ask, ...paused.messages,
+      { role: "tool", content: [{ type: "tool-approval-response", approvalId, approved: true, providerExecuted: true }] },
+    ]);
+    expect(approvalBodies).toEqual([{ choice: "once", request_id: "prompt-123", execution_generation: 7 }]);
+    expect(calls.filter((call) => call === "POST /p/coder/v1/runs")).toHaveLength(1);
+    expect(resumed.text).toBe("Three rows.");
   });
 
   it("a denied approval posts deny and shows no second result for the call", async () => {

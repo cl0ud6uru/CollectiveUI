@@ -175,8 +175,23 @@ describe('Hermes Runs stream recovery', () => {
     expect(f.calls.filter(c => c.method === 'POST' && c.path.endsWith('/runs'))).toHaveLength(1);
   });
 
-  it('keeps status fallback across an approval pause and worker restart without replaying an old approval', async () => {
+  it.each([
+    {
+      name: 'legacy approval',
+      status: { approval: { request_id: 'approval-synthetic', command: 'Synthetic', choices: ['once', 'deny'] } },
+      decision: { request_id: 'approval-synthetic', choice: 'deny' },
+    },
+    {
+      name: 'session approval',
+      status: { pending_controls: [
+        { kind: 'clarify', prompt_id: 'unrelated' },
+        { kind: 'approval', prompt_id: 'approval-synthetic', execution_generation: 5, command: 'Synthetic', choices: ['once', 'deny'] },
+      ] },
+      decision: { request_id: 'approval-synthetic', choice: 'deny', execution_generation: 5 },
+    },
+  ])('recovers $name from run status and answers it after a worker restart', async ({ status, decision }) => {
     let saved: ResumeState | undefined; let answered = false; let streams = 0;
+    const approvalBodies: unknown[] = [];
     const fetcher = (async (url: string, init: RequestInit = {}) => {
       if (url.endsWith('/runs') && init.method === 'POST') return json({ run_id: 'run_synthetic' });
       if (url.endsWith('/events')) {
@@ -184,9 +199,9 @@ describe('Hermes Runs stream recovery', () => {
         if (streams === 1) return events([frame({ event: 'tool.started', tool: 'terminal', preview: 'Synthetic' }, 0)], true);
         return events([frame({ event: 'replay.truncated' })]);
       }
-      if (url.endsWith('/approval')) { answered = true; return json({ resolved: 1 }); }
+      if (url.endsWith('/approval')) { approvalBodies.push(JSON.parse(String(init.body))); answered = true; return json({ resolved: 1 }); }
       return json(answered ? { status: 'completed', output: 'Done', usage: {} } : {
-        status: 'waiting_for_approval', approval: { request_id: 'approval-synthetic', command: 'Synthetic', choices: ['once', 'deny'] },
+        status: 'waiting_for_approval', ...status,
       });
     }) as typeof fetch;
     const ctx = {
@@ -206,6 +221,7 @@ describe('Hermes Runs stream recovery', () => {
     ] });
     const resumedParts = [];
     for await (const part of resumed.fullStream) resumedParts.push(part);
+    expect(approvalBodies).toEqual([decision]);
     expect(streams).toBe(2);
     expect(resumedParts.filter(p => p.type === 'tool-approval-request')).toHaveLength(0);
     expect(await resumed.text).toBe('Done');

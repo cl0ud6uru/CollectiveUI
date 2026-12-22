@@ -22,7 +22,7 @@ export type MapperState = {
   approvalTimeoutSec?: number;
 };
 
-export type Approval = { approvalId: string; requestId: string; toolCallId: string };
+export type Approval = { approvalId: string; requestId: string; toolCallId: string; executionGeneration?: number };
 
 export type Outcome =
   | { kind: "completed"; usage: LanguageModelV4Usage; output: string; runtime: { provider?: string; model?: string } }
@@ -34,14 +34,18 @@ export type Step = { parts: LanguageModelV4StreamPart[]; approval?: Approval & {
 /** Stable per run and unique per call; safe inside the approval id (no dots). */
 const callId = (runId: string, n: number) => `hc_${runId.replace(/^run_/, "").slice(0, 12)}_${n}`;
 
-/** hermes.<run_id>.<request_id>.<tool_call_id>: everything a later request needs to answer and resume. */
-export function approvalIdFor(runId: string, requestId: string, toolCallId: string) {
-  return `hermes.${runId}.${requestId}.${toolCallId}`;
+/** Preserve the legacy id and append the session execution generation when Hermes requires it. */
+export function approvalIdFor(runId: string, requestId: string, toolCallId: string, executionGeneration?: number) {
+  const id = `hermes.${runId}.${requestId}.${toolCallId}`;
+  return executionGeneration === undefined ? id : `${id}.${executionGeneration}`;
 }
 
 export function parseApprovalId(id: string): Approval | null {
-  const m = /^hermes\.(run_[A-Za-z0-9]+)\.([A-Za-z0-9_-]{1,256})\.(hc_[A-Za-z0-9]+_\d+)$/.exec(id);
-  return m ? { approvalId: id, requestId: m[2], toolCallId: m[3] } : null;
+  const m = /^hermes\.(run_[A-Za-z0-9]+)\.([A-Za-z0-9_-]{1,256})\.(hc_[A-Za-z0-9]+_\d+)(?:\.(\d+))?$/.exec(id);
+  if (!m) return null;
+  const executionGeneration = m[4] === undefined ? undefined : Number(m[4]);
+  if (executionGeneration !== undefined && !isExecutionGeneration(executionGeneration)) return null;
+  return { approvalId: id, requestId: m[2], toolCallId: m[3], ...(executionGeneration === undefined ? {} : { executionGeneration }) };
 }
 
 export const runIdOfApproval = (id: string) => /^hermes\.(run_[A-Za-z0-9]+)\./.exec(id)?.[1] ?? null;
@@ -49,6 +53,7 @@ export const runIdOfApproval = (id: string) => /^hermes\.(run_[A-Za-z0-9]+)\./.e
 const toolName = (tool: string) => `${HERMES_TOOL_PREFIX}${tool.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 50) || "tool"}`;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+const isExecutionGeneration = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 export function usageFrom(raw: unknown): LanguageModelV4Usage {
   const u = (raw ?? {}) as Record<string, unknown>;
@@ -200,21 +205,25 @@ export class HermesMapper {
         break;
       }
       case "approval.request": {
-        const requestId = str(e.request_id);
+        const promptId = str(e.prompt_id);
+        const requestId = promptId || str(e.request_id);
+        const executionGeneration = isExecutionGeneration(e.execution_generation) ? e.execution_generation : undefined;
+        if (!/^[A-Za-z0-9_-]{1,256}$/.test(requestId) || (promptId && executionGeneration === undefined)) break;
         const command = str(e.command);
         const reason = str(e.description) || str(e.pattern_key);
         const expires = this.state.approvalTimeoutSec ? { expires_in_s: this.state.approvalTimeoutSec } : {};
+        const requestApproval = (toolCallId: string): Step => {
+          const approvalId = approvalIdFor(this.state.runId, requestId, toolCallId, executionGeneration);
+          parts.push({ type: "tool-approval-request", approvalId, toolCallId });
+          return { parts, approval: { approvalId, requestId, toolCallId, command, reason, executionGeneration } };
+        };
         let target = this.held;
         if (str(e.tool_id)) {
           const exact = this.state.open.find(o => o.upstreamId === e.tool_id);
           if (!exact) break;
           if (target && target.id !== exact.id) parts.push(...this.flushHeld());
           target = this.held?.id === exact.id ? this.held : null;
-          if (!target) {
-            const approvalId = approvalIdFor(this.state.runId, requestId, exact.id);
-            parts.push({ type: "tool-approval-request", approvalId, toolCallId: exact.id });
-            return { parts, approval: { approvalId, requestId, toolCallId: exact.id, command, reason } };
-          }
+          if (!target) return requestApproval(exact.id);
         }
         if (target) {
           this.held = null;
@@ -230,10 +239,7 @@ export class HermesMapper {
             this.toolCall(parts, id, "approval", { command, reason, ...expires });
           }
         }
-        if (!requestId) break;
-        const approvalId = approvalIdFor(this.state.runId, requestId, target.id);
-        parts.push({ type: "tool-approval-request", approvalId, toolCallId: target.id });
-        return { parts, approval: { approvalId, requestId, toolCallId: target.id, command, reason } };
+        return requestApproval(target.id);
       }
       case "run.completed": {
         const output = str(e.output);
