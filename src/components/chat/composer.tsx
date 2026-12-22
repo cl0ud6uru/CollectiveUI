@@ -17,7 +17,13 @@ type PendingFile = { key: string; filename: string; mediaType: string; preview?:
 /** Tracks typing intent across disabled controls and chat layout changes. */
 export type ComposerFocusState = { restore: boolean; initialized: boolean };
 
-export type ComposerHandle = { focus: () => void; setText: (t: string, ownedReplyMention?: string | null, focus?: boolean) => void; restoreDraft: (text: string, files: UploadedFile[], mention: string | null) => void; appendText: (t: string) => void; setReplyMention: (prefix: string | null) => void; getReplyMention: () => string | null; submit: (text?: string) => Promise<void> };
+export type ComposerHandle = { focus: () => void; setText: (t: string, ownedReplyMention?: string | null, focus?: boolean) => void; restoreDraft: (text: string, files: UploadedFile[], mention: string | null) => void; appendText: (t: string) => void; suggest: (t: string, suggestions: string[]) => void; setReplyMention: (prefix: string | null) => void; getReplyMention: () => string | null; submit: (text?: string) => Promise<void> };
+
+/** Office apps put a picture beside copied text; file managers put the file's own name or path there instead. */
+function hasPastedText(clipboard: DataTransfer, files: File[]) {
+  const lines = clipboard.getData("text/plain").split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
+  return lines.some((line) => !files.some((file) => line === file.name || line.endsWith(`/${file.name}`) || line.endsWith(`\\${file.name}`)));
+}
 
 type SpeechRecognitionLike = {
   lang: string;
@@ -40,7 +46,8 @@ const noopSubscribe = () => () => {};
 export const Composer = forwardRef<
   ComposerHandle,
   {
-    onSend: (text: string, files: UploadedFile[]) => void | boolean | Promise<void | boolean>;
+    /** `starter`: the text came from a starter prompt, so the typed draft stays in the composer. */
+    onSend: (text: string, files: UploadedFile[], starter: boolean) => void | boolean | Promise<void | boolean>;
     onStop: () => void;
     busy: boolean;
     stopping?: boolean;
@@ -103,6 +110,11 @@ export const Composer = forwardRef<
     },
     appendText: (t: string) => {
       setText(current => `${current}${current && !/\s$/.test(current) ? " " : ""}${t}`);
+      requestAnimationFrame(() => taRef.current?.focus());
+    },
+    // Choosing another suggestion replaces the untouched one; anything the person typed is kept.
+    suggest: (t: string, suggestions: string[]) => {
+      setText(current => !current.trim() || suggestions.includes(current) ? t : `${current}${/\s$/.test(current) ? "" : " "}${t}`);
       requestAnimationFrame(() => taRef.current?.focus());
     },
     getReplyMention: () => replyMention.current,
@@ -261,10 +273,12 @@ export const Composer = forwardRef<
     const draft = text;
     const sentKeys = new Set(files.map((f) => f.key));
     try {
-      const accepted = await onSend(messageText, files.flatMap((f) => (f.uploaded ? [f.uploaded] : [])));
+      const accepted = await onSend(messageText, files.flatMap((f) => (f.uploaded ? [f.uploaded] : [])), starterText !== undefined);
       if (accepted !== false) {
-        replyMention.current = null;
-        setText((current) => current === draft ? "" : current);
+        if (starterText === undefined) {
+          replyMention.current = null;
+          setText((current) => current === draft ? "" : current);
+        }
         setFiles((current) => current.filter((f) => !sentKeys.has(f.key)));
       }
     } finally {
@@ -315,13 +329,15 @@ export const Composer = forwardRef<
     <div
       className="relative"
       onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
         e.preventDefault();
         setDragging(true);
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => {
-        e.preventDefault();
         setDragging(false);
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
         if (e.dataTransfer.files.length) upload(e.dataTransfer.files);
       }}
     >
@@ -433,7 +449,7 @@ export const Composer = forwardRef<
           onChange={(e) => { setText(e.target.value); setMenuIndex(0); setMenuDismissed(false); setMentionIndex(0); setMentionDismissed(false); }}
           onPaste={(e) => {
             const pasted = Array.from(e.clipboardData.files);
-            if (pasted.length) {
+            if (pasted.length && !hasPastedText(e.clipboardData, pasted)) {
               e.preventDefault();
               upload(pasted);
             }

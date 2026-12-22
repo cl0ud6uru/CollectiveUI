@@ -4,6 +4,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { AlertTriangle, Link2, Loader2, RefreshCw, Share2 } from "lucide-react";
 import { createBotTemplate, getBotTemplate, revokeBotTemplate, updateBotTemplate } from "@/app/(chat)/bots/actions";
+import { copyText } from "@/components/copy-text";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
 
@@ -46,12 +47,12 @@ export function ShareTemplateButton({ botId, className }: { botId: string; class
         ) : state ? (
           <div className="space-y-3">
             <div className="flex items-center gap-2 rounded-full border border-border p-1.5 pl-4">
-              <span className="flex-1 truncate text-sm text-muted">{url}</span>
+              <span className="flex-1 select-all truncate text-sm text-muted">{url}</span>
               <Button
                 size="sm"
                 onClick={async () => {
-                  await navigator.clipboard.writeText(url).catch(() => {});
-                  toast.success("Link copied");
+                  if (await copyText(url)) toast.success("Link copied");
+                  else toast.error("Could not copy the link. Select it and copy it yourself.");
                 }}
               >
                 Copy link

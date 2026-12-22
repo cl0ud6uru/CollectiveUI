@@ -1,5 +1,6 @@
 "use client";
 
+import { ApprovalInput } from "@/components/chat/approval-input";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 
@@ -46,7 +47,7 @@ function ActiveCandidateApprovals({ conversationId }: { conversationId: string }
     {approvals.map(row => <div key={row.id} className="my-2 min-w-0 wrap-anywhere rounded-xl border border-border p-3 text-sm">
       <p className="font-medium">Allow {row.action}?</p>
       <p className="text-muted">Resources: {row.resourceIds.join(", ")}</p>
-      <pre className="my-2 max-h-40 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(row.input, null, 2)}</pre>
+      <div className="my-2"><ApprovalInput value={row.input} /></div>
       <p className="mb-2 text-xs text-muted">Approve this action once. Unanswered requests expire. Approval does not confirm completion.</p>
       <div className="flex gap-2"><Button disabled={answering !== null} onClick={() => void answer(row.id, "approved")}>Allow once</Button>
         <Button variant="outline" disabled={answering !== null} onClick={() => void answer(row.id, "rejected")}>Deny</Button></div>

@@ -107,14 +107,14 @@ export function WorkspaceApproval({
         <Button size="sm" disabled={disabled} onClick={() => onApprove(id)}>
           <Check className="h-4 w-4" /> {name === "workspace_bash" ? "Run" : "Allow once"}
         </Button>
+        <Button size="sm" disabled={disabled} variant="ghost" onClick={() => onDeny(id)}>
+          <X className="h-4 w-4" /> Deny
+        </Button>
         {name !== "workspace_bash" && onAlwaysAllow && (
           <Button size="sm" disabled={disabled} variant="outline" onClick={() => onAlwaysAllow(id, name)}>
             Always allow
           </Button>
         )}
-        <Button size="sm" disabled={disabled} variant="ghost" onClick={() => onDeny(id)}>
-          <X className="h-4 w-4" /> Deny
-        </Button>
         {name === "workspace_bash" && <span className="ml-auto text-xs text-subtle">Workspace permissions control approvals. Your workspace has no network.</span>}
       </div>
     </div>

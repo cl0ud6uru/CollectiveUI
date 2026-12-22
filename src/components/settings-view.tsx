@@ -120,7 +120,6 @@ export function SettingsView({
       <div className="min-w-0 flex-1 space-y-6">
         {/* Preserve one-time recovery codes if someone switches settings sections before saving them. */}
         <div hidden={tab !== "Security"}>{security}</div>
-        {tab === "General" && <CodexAllowance />}
         {tab === "General" && (
           <>
             <Field label="Theme">
@@ -151,6 +150,7 @@ export function SettingsView({
               Keyboard shortcuts: <kbd className="rounded bg-surface-2 px-1">Ctrl/⌘ K</kbd> search ·{" "}
               <kbd className="rounded bg-surface-2 px-1">Ctrl/⌘ Shift O</kbd> new chat · <kbd className="rounded bg-surface-2 px-1">Ctrl/⌘ Shift S</kbd> toggle sidebar
             </div>
+            <CodexAllowance />
           </>
         )}
 

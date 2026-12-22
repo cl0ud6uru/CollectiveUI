@@ -3,7 +3,7 @@
 import { BrandMark } from "@/components/brand-mark";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import {
   Archive,
@@ -131,18 +131,25 @@ function ConversationItem({ c, active, recent = false }: { c: ConversationSummar
   const router = useRouter();
   const stacked = !!c.isGroup && !!c.memberBotIds?.some((id) => bots.some((b) => b.id === id));
   const isCurrent = usePathname() === `/c/${c.id}`;
-  const [editing, setEditing] = useState(false);
+  /** The title when renaming started; null while not renaming. */
+  const [editing, setEditing] = useState<string | null>(null);
   const [title, setTitle] = useState(c.title);
+  const currentTitle = useRef(c.title);
+  useEffect(() => { currentTitle.current = c.title; }, [c.title]);
 
   async function commitRename() {
-    setEditing(false);
+    setEditing(null);
     const t = title.trim();
-    if (!t || t === c.title) return setTitle(c.title);
+    if (!t || t === editing?.trim() || t === c.title) return;
     upsertConversation({ id: c.id, title: t });
-    await renameConversation(c.id, t).catch(() => toast.error("Rename failed"));
+    await renameConversation(c.id, t).catch(() => {
+      // Keep a newer title that arrived while the request was in flight.
+      if (currentTitle.current === t) upsertConversation({ id: c.id, title: c.title });
+      toast.error("Rename failed");
+    });
   }
 
-  if (editing) {
+  if (editing !== null) {
     return (
       <div className="px-1">
         <input
@@ -153,10 +160,7 @@ function ConversationItem({ c, active, recent = false }: { c: ConversationSummar
           onBlur={commitRename}
           onKeyDown={(e) => {
             if (e.key === "Enter") commitRename();
-            if (e.key === "Escape") {
-              setTitle(c.title);
-              setEditing(false);
-            }
+            if (e.key === "Escape") setEditing(null);
           }}
           className="h-9 w-full rounded-lg border border-border bg-bg px-2 text-sm outline-none focus:border-muted"
         />
@@ -199,7 +203,7 @@ function ConversationItem({ c, active, recent = false }: { c: ConversationSummar
           >
             {c.pinned ? <PinOff /> : <Pin />} {c.pinned ? "Unpin" : "Pin"}
           </MenuItem>
-          <MenuItem onSelect={() => setEditing(true)}>
+          <MenuItem onSelect={() => { setTitle(c.title); setEditing(c.title); }}>
             <Pencil /> Rename
           </MenuItem>
           <MenuSub>

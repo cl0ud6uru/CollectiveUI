@@ -335,8 +335,8 @@ export function BotBuilder({
   }
 
   return (
-    <div className="grid h-full min-h-0 lg:grid-cols-2">
-      <div className="min-h-0 overflow-y-auto border-r border-border">
+    <div className={cn("grid h-full min-h-0", previewTarget && "lg:grid-cols-2")}>
+      <div className={cn("min-h-0 overflow-y-auto", previewTarget && "lg:border-r lg:border-border")}>
         <div className="mx-auto max-w-2xl px-5 py-4">
           <div className="mb-6 flex justify-center">
             <div className="flex rounded-full bg-surface-2 p-1 text-sm">
@@ -662,7 +662,8 @@ export function BotBuilder({
           )}
 
           {saveError && <p role="alert" className="mt-4 text-sm text-danger">{saveError}</p>}
-          <div className="sticky bottom-0 mt-6 flex items-center gap-2 border-t border-border bg-bg py-3">
+          {/* Nothing can be saved until a draft or a name exists. */}
+          {(botId || tab === "configure" || !!form.name.trim()) && <div className="sticky bottom-0 mt-6 flex items-center gap-2 border-t border-border bg-bg py-3">
             <Button onClick={save} disabled={pending || !form.name.trim() || (form.codex ? !form.codex.model.trim() : !form.appId)}>
               {pending && <Loader2 className="h-4 w-4 animate-spin" />} {botId ? service ? "Save draft" : "Update" : "Create"}
             </Button>
@@ -675,21 +676,17 @@ export function BotBuilder({
                 className="ml-auto text-danger"
               />
             )}
-          </div>
+          </div>}
         </div>
       </div>
-      <div className="hidden min-h-0 flex-col lg:flex">
+      {previewTarget && <div className="hidden min-h-0 flex-col lg:flex">
         <div className="flex items-center gap-2 px-4 pt-3 text-sm font-medium text-muted">
           <Sparkles className="h-4 w-4" /> Preview
         </div>
         <div className="min-h-0 flex-1">
-          {previewTarget ? (
-            <Chat embedded key={newChatId} isNew target={previewTarget} initialRows={[]} initialLeafId={null} />
-          ) : (
-            <div className="flex h-full items-center justify-center text-sm text-muted">Create the bot to preview it here.</div>
-          )}
+          <Chat embedded key={newChatId} isNew target={previewTarget} initialRows={[]} initialLeafId={null} />
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

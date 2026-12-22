@@ -29,15 +29,16 @@ export function CodexAllowance({ initial }: { initial?: CodexAllowanceView }) {
     catch (error) { setError(error instanceof Error ? error.message : 'Allowance refresh failed.'); }
     finally { setBusy(false); }
   }
+  // Nothing here is useful until an operator turns the bridge on.
+  if (!view || view.state === 'disabled') return null;
   return <section aria-labelledby="codex-allowance-title" className="space-y-4 rounded-2xl border border-border p-5">
     <h2 id="codex-allowance-title" className="font-semibold">Personal Codex subscription allowance</h2>
     <p className="text-sm text-muted">Visible only to you. Subscription allowance is separate from OpenAI API dollars. Only windows reported by a supported authenticated Codex runtime appear here.</p>
-    {!view && <p role="status" className="text-sm">Checking runtime connection…</p>}
-    {view?.message && <p role="status" className="text-sm">{view.message}</p>}
-    {view && (view.state === 'disabled' || view.state === 'unavailable') && <p className="text-sm text-muted">An operator must connect an isolated, authenticated per-user Codex app-server before this bar can report allowance. An organization billing key and existing response-header snapshots cannot supply it.</p>}
-    {view?.runtimeLabel && <p className="text-xs text-muted">Runtime: {view.runtimeLabel} · Source: Codex app-server · Last full read: {view.lastReadAt ? new Date(view.lastReadAt).toLocaleString() : 'Never'}</p>}
-    {view && (view.state === 'ready' || view.state === 'error') && !view.windows.length && <p className="text-sm">No allowance windows returned.</p>}
-    {view?.windows.map(window => {
+    {view.message && <p role="status" className="text-sm">{view.message}</p>}
+    {view.state === 'unavailable' && <p className="text-sm text-muted">An operator must connect an isolated, authenticated per-user Codex app-server before this bar can report allowance. An organization billing key and existing response-header snapshots cannot supply it.</p>}
+    {view.runtimeLabel && <p className="text-xs text-muted">Runtime: {view.runtimeLabel} · Source: Codex app-server · Last full read: {view.lastReadAt ? new Date(view.lastReadAt).toLocaleString() : 'Never'}</p>}
+    {(view.state === 'ready' || view.state === 'error') && !view.windows.length && <p className="text-sm">No allowance windows returned.</p>}
+    {view.windows.map(window => {
       const stale = quotaStale(window, clock); const percent = window.usedPercent.value;
       return <div key={`${window.limitId}:${window.kind}`} className="space-y-2 rounded-xl bg-surface-2 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-sm"><span className="break-all font-medium">{window.limitName ?? window.limitId} · {window.kind}</span><span>{percent === null ? 'Usage unknown' : `${percent}% used`}{stale ? ' · Stale' : ''}</span></div>
@@ -47,7 +48,7 @@ export function CodexAllowance({ initial }: { initial?: CodexAllowanceView }) {
         {(window.windowDurationMins.observedAt !== window.usedPercent.observedAt || window.resetsAt.observedAt !== window.usedPercent.observedAt) && <p className="text-xs text-muted">Window details last observed: duration {new Date(window.windowDurationMins.observedAt).toLocaleString()} ({window.windowDurationMins.source}) · reset {new Date(window.resetsAt.observedAt).toLocaleString()} ({window.resetsAt.source})</p>}
       </div>;
     })}
-    {view && (view.state === 'ready' || view.state === 'error' || view.state === 'needs_auth') && <Button variant="outline" disabled={busy} onClick={() => void refresh()}>{busy ? 'Refreshing…' : 'Refresh Codex allowance'}</Button>}
+    {(view.state === 'ready' || view.state === 'error' || view.state === 'needs_auth') && <Button variant="outline" disabled={busy} onClick={() => void refresh()}>{busy ? 'Refreshing…' : 'Refresh Codex allowance'}</Button>}
     {error && <p role="alert" className="text-sm text-danger">{error}</p>}
   </section>;
 }
