@@ -21,12 +21,16 @@ import { recoveryBinding, recoveryOwnership } from './recovery-contract';
 type Session = typeof remoteHermesSessions.$inferSelect;
 type PendingPrompt = { nativeId: string | number; prompt: NativePrompt; params: RpcRecord; socketEpoch: number };
 type Cached = { row: Session; view: NativeSessionView; pending: Map<string, PendingPrompt>; refreshedAt: number; eventRevision: number; socketEpoch: number; ownerInstanceId: string; leaseGeneration: number; ownerSocketEpoch: number };
+type QueuedFrame = { frame: NativeFrame; socketEpoch: number };
+/** Frames of one native session, applied in arrival order. `text` is a queued delta that can still take more text. */
+type FrameQueue = { tail: Promise<void>; text?: QueuedFrame };
 const processInstanceId = randomUUID();
 export class NativeHub {
   readonly changes = new EventEmitter();
   readonly socket: DashboardSocket;
   readonly sessions = new Map<string, Cached>();
   private refreshing = new Map<string, Promise<NativeSessionView>>();
+  private readonly frames = new Map<string, FrameQueue>();
   private idle?: NodeJS.Timeout;
   private pinned?: { baseUrl: string; address: string };
   private retired = false;
@@ -482,7 +486,7 @@ export class NativeHub {
     }, 5 * 60_000);
     this.idle.unref();
   }
-  close() { this.retired = true; this.unregister(); clearTimeout(this.idle); this.socket.close(); this.sessions.clear(); hubs.delete(`${this.ownerId}:${this.connectionId}`); }
+  close() { this.retired = true; this.unregister(); clearTimeout(this.idle); this.socket.close(); this.sessions.clear(); this.frames.clear(); hubs.delete(`${this.ownerId}:${this.connectionId}`); }
   async refresh(row: Session): Promise<NativeSessionView> {
     if (await remoteRecoveryFenceActive(db, row.id)) {
       const cached = this.sessions.get(row.id);
@@ -530,6 +534,8 @@ export class NativeHub {
     const runtimeId = typeof snapshot.session_id === 'string' ? snapshot.session_id : '';
     const storedId = typeof snapshot.stored_session_id === 'string' ? snapshot.stored_session_id : row.storedId;
     if (!runtimeId) throw new HttpError(502, 'Hermes did not return a native session identity.');
+    // This snapshot already contains the frames received before it: apply those to the view it may replace, not after.
+    await this.frames.get(runtimeId)?.tail;
     const view = sessionView(row.id, row.profile, snapshot, this.socket.state);
     const pending = new Map<string, PendingPrompt>();
     for (const raw of Array.isArray(snapshot.open_requests) ? snapshot.open_requests : []) {
@@ -620,7 +626,25 @@ export class NativeHub {
     });
   }
   private onFrame(frame: NativeFrame, socketEpoch: number) {
-    void this.applyFrame(frame, socketEpoch).catch(() => {});
+    if (this.retired) return;
+    const params = record(frame.params), payload = record(params.payload);
+    const session = String(params.session_id);
+    const queue: FrameQueue = this.frames.get(session) ?? { tail: Promise.resolve() };
+    const text = frame.method === 'event' && params.type === 'message.delta' && typeof payload.text === 'string' ? payload.text : undefined;
+    if (text !== undefined && queue.text?.socketEpoch === socketEpoch) {
+      // Each frame costs a transaction; text that arrives while earlier frames are applied shares one.
+      const waiting = record(queue.text.frame.params);
+      queue.text.frame = { ...frame, params: { ...params, payload: { ...payload, text: String(record(waiting.payload).text) + text } } };
+      return;
+    }
+    const queued: QueuedFrame = { frame, socketEpoch };
+    queue.text = text !== undefined ? queued : undefined;
+    const tail = queue.tail.then(async () => {
+      if (queue.text === queued) queue.text = undefined;
+      if (!this.retired) await this.applyFrame(queued.frame, queued.socketEpoch);
+    }).catch(() => {}).then(() => { if (this.frames.get(session)?.tail === tail) this.frames.delete(session); });
+    queue.tail = tail;
+    this.frames.set(session, queue);
   }
   private async applyFrame(frame: NativeFrame, socketEpoch: number) {
     const p = record(frame.params);
@@ -699,9 +723,8 @@ export class NativeHub {
     }
     this.changes.emit(cached.row.id);
     });
-    if (refreshAfter) {
-      try { await this.refreshAfterPending(cached.row); } catch { cached.view.uncertain = true; }
-    }
+    // Not awaited: a refresh waits for the frames queued so far, and later frames must not wait for the refresh.
+    if (refreshAfter) void this.refreshAfterPending(cached.row).catch(() => { cached.view.uncertain = true; });
   }
   async answer(row: Session, requestId: string, input: unknown) {
     await this.refresh(row);

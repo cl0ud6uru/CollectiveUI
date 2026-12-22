@@ -204,6 +204,12 @@ export class HermesMapper {
         const command = str(e.command);
         const reason = str(e.description) || str(e.pattern_key);
         const expires = this.state.approvalTimeoutSec ? { expires_in_s: this.state.approvalTimeoutSec } : {};
+        if (fromStatus && str(e.tool_id) && !this.state.open.some(o => o.upstreamId === e.tool_id)) {
+          // Its tool.started was lost with the event stream: announce the call from the approval itself.
+          parts.push(...this.flushHeld());
+          this.held = { id: this.nextId(), tool: str(e.tool) || "approval", preview: "" };
+          this.state.open.push({ id: this.held.id, tool: this.held.tool, upstreamId: str(e.tool_id) });
+        }
         let target = this.held;
         if (str(e.tool_id)) {
           const exact = this.state.open.find(o => o.upstreamId === e.tool_id);

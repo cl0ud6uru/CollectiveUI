@@ -1,9 +1,18 @@
-import type { LanguageModelMiddleware } from "ai";
+import { APICallError, type LanguageModelMiddleware } from "ai";
 import { isAnthropicFamily, speaksResponses, type AnyProviderConfig, type EnabledKind } from "./catalog";
 import { isCompleteFinish, mapUsage, recordUsage, type ProviderUsage, type UsageContext } from "./usage";
 
 type Purpose = UsageContext["purpose"] | "probe";
 type StreamPart<S> = S extends ReadableStream<infer T> ? T : never;
+
+/** Reasoning models that OpenAI documents as refusing effort "none"; dated snapshots included. */
+const REFUSES_NO_REASONING = /^(?:o\d+(?:-mini)?|gpt-5(?:-(?:mini|nano|codex))?)(?:-\d{4}-\d{2}-\d{2})?$/;
+/** Title budget for a Responses model that can't switch reasoning off; the turn's title timeout still applies. */
+const REASONING_TITLE_TOKENS = 2048;
+
+/** The provider refused the reasoning effort itself (e.g. "Unsupported value: 'none' …", param "reasoning.effort"). */
+const refusedEffort = (err: unknown) => APICallError.isInstance(err) && err.statusCode === 400 &&
+  /reasoning[._]effort|unsupported value: '(?:none|low)'/i.test(`${err.message} ${err.responseBody ?? ""}`);
 
 /**
  * Provider defaults for native providers (never applied to OpenAI-compatible apps, which must stay byte-identical).
@@ -38,8 +47,25 @@ export function defaultsMiddleware(kind: EnabledKind, config: AnyProviderConfig,
         p.reasoning = "none";
         const floor = anthropicFamily ? (purpose === "probe" ? 64 : 1024) : responses ? (purpose === "probe" ? 64 : 512) : 0;
         if ((p.maxOutputTokens ?? 0) < floor) p.maxOutputTokens = floor;
+        if (responses && REFUSES_NO_REASONING.test(modelId)) {
+          p.reasoning = "low";
+          if (purpose === "title") p.maxOutputTokens = Math.max(p.maxOutputTokens ?? 0, REASONING_TITLE_TOKENS);
+          // Any effort but "none" makes the SDK ask for reasoning summaries, which need a verified organization.
+          const ns = kind === "azure" ? "azure" : "openai";
+          p.providerOptions = { ...p.providerOptions, [ns]: { reasoningSummary: null, ...p.providerOptions?.[ns] } };
+        }
       }
       return p;
+    },
+    // A deployment can have any name, so only the refusal tells that its model can't take the effort sent above.
+    wrapGenerate: async ({ doGenerate, params, model }) => {
+      try {
+        return await doGenerate();
+      } catch (err) {
+        if (!responses || (purpose !== "title" && purpose !== "probe") || !params.reasoning || !refusedEffort(err)) throw err;
+        return model.doGenerate({ ...params, reasoning: undefined,
+          ...(purpose === "title" ? { maxOutputTokens: Math.max(params.maxOutputTokens ?? 0, REASONING_TITLE_TOKENS) } : {}) });
+      }
     },
   };
 }

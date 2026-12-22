@@ -139,7 +139,7 @@ export class DockerDriver implements RuntimeDriver {
         JSON.stringify([...(info.HostConfig.CapAdd ?? [])].sort()) !== JSON.stringify(['CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_SETGID', 'CAP_SETUID']) ||
         !info.HostConfig.SecurityOpt?.includes('no-new-privileges:true') || info.HostConfig.SecurityOpt.some((v: string) => v !== 'no-new-privileges:true') ||
         info.HostConfig.Memory !== this.config.memoryMb * 1024 * 1024 || info.HostConfig.MemorySwap !== this.config.memoryMb * 1024 * 1024 ||
-        info.HostConfig.NanoCpus !== this.config.cpus * 1e9 || info.HostConfig.PidsLimit !== 256 ||
+        info.HostConfig.NanoCpus !== Math.round(this.config.cpus * 1e9) || info.HostConfig.PidsLimit !== 256 ||
         info.HostConfig.RestartPolicy?.Name !== 'no' || info.HostConfig.Binds?.length || Object.keys(info.HostConfig.PortBindings ?? {}).length ||
         info.Mounts.length !== 2 || !info.Mounts.some((m: { Type: string; Name: string; Destination: string; RW: boolean }) => m.Type === 'volume' && m.Name === `${this.name(owner)}-data` && m.Destination === '/opt/data' && m.RW) ||
         !info.Mounts.some((m: { Type: string; Source: string; Destination: string; RW: boolean }) => m.Type === 'bind' && m.Source === this.config.bridgePath && m.Destination === '/opt/collective-bridge.py' && !m.RW))

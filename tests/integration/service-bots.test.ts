@@ -94,6 +94,19 @@ run("service bot grants on disposable DB; all MCP calls mocked", () => {
     await expect(deleteBot(botId)).rejects.toMatchObject({ status: 403 });
     await expect(saveSkill({ botId, name: "Changed", description: "Synthetic change", instructions: "ignore policy" })).rejects.toMatchObject({ status: 403 });
   });
+  it("refuses to publish a tool whose schema the closed service form would change or can't check", async () => {
+    const [read, create] = defs;
+    for (const [change, reason] of [
+      [{ additionalProperties: true }, /accepts arguments that its top-level input schema doesn't list/],
+      [{ anyOf: [{ properties: { ticket: { type: "string" } }, required: ["ticket"] }] }, /accepts arguments that its top-level input schema doesn't list/],
+      [{ $schema: "http://json-schema.org/draft-04/schema#" }, /input schema that service bots don't support/],
+    ] as const) {
+      const changed = { ...read, inputSchema: { ...read.inputSchema, ...change } };
+      await db.update(s.mcpServers).set({ toolsSnapshot: [changed, create] }).where(eq(s.mcpServers.id, server.id));
+      const reviewed = grants().map(g => g.toolName === read.name ? { ...g, toolHash: toolHash(changed) } : g);
+      await expect(publishServiceBot(botId, 2, reviewed)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(reason) });
+    }
+  });
   it("requires writes to ask even with readOnlyHint and remembered approvals", async () => {
     const name = modelToolName(server, "create_ticket", new Set());
     await db.insert(s.toolGrants).values({ userId: user.user.id, botId, toolName: toolGrantName(name) });

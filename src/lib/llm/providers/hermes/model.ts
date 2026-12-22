@@ -19,7 +19,7 @@ import type {
   LanguageModelV4StreamResult,
 } from "@ai-sdk/provider";
 import type { RunHandle } from "@/lib/runs/types";
-import { answerApproval, getRun, HermesError, HermesPreAdmissionError, runEvents, startRun, stopRun, type HermesEvent, type HermesRunStatus, type HermesTarget } from "./client";
+import { answerApproval, getRun, HermesError, HermesPreAdmissionError, runEvents, startRun, stopRun, type HermesErrorCode, type HermesEvent, type HermesRunStatus, type HermesTarget } from "./client";
 import { EMPTY_USAGE, HermesMapper, parseApprovalId, runIdOfApproval, type Approval } from "./mapper";
 import { dropParkedForAgentRun, EventTap, holdTtlMs, isParked, park, parkedForAgentRun, parkedForSession, unpark, type ParkedRun } from "./runs";
 
@@ -50,7 +50,29 @@ function eventSequence(value: unknown): number | undefined {
   return Number.isSafeInteger(sequence) ? sequence : undefined;
 }
 const STREAM_RECONNECTS = 2;
+/** Wait before each stream reconnect, so a proxy reload isn't used up within milliseconds. */
+const RECONNECT_MS = 250;
+const STATUS_POLL_MS = 1000;
+/** How long the status may keep failing (doubling waits up to the cap) before the turn gives up on the run. */
+const STATUS_RETRY_MS = 500;
+const STATUS_RETRY_MAX_MS = 10_000;
+const STATUS_OUTAGE_MS = 120_000;
+const TRANSIENT = new Set<HermesErrorCode>(["unreachable", "server", "busy"]);
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
+
+/** Waits `ms`, or until the turn is stopped. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
 
 /** What a Hermes call open at the end of a run whose events were lost shows (see HermesMapper.closeOpen). */
 function lostResult(answer: "resolved" | "not_pending" | undefined) {
@@ -369,6 +391,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
     let replayable = tap.lastSeq === undefined || cursor !== undefined;
     let reattached = tap.lastSeq !== undefined;
     let reconnects = 0;
+    let settledBefore = false;
     let parked = false;
     let settled = false;
     const onAbort = () => {
@@ -394,7 +417,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
           next = await tap.next(mapper.holding ? HOLD_MS : undefined);
         } catch (err) {
           // Only read-only transport recovery is retried; never admission or approval mutations.
-          if (!(err instanceof HermesError) || !["not_found", "unreachable", "server", "busy"].includes(err.code)) throw err;
+          if (!(err instanceof HermesError) || (err.code !== "not_found" && !TRANSIENT.has(err.code))) throw err;
           reconnectAllowed = err.code !== "not_found";
           next = null;
         }
@@ -419,12 +442,17 @@ export class HermesLanguageModel implements LanguageModelV4 {
         if (next === null) {
           tap.close();
           if (!signal?.aborted && reconnectAllowed && replayable && cursor !== undefined && reconnects < STREAM_RECONNECTS) {
-            ++reconnects;
+            await pause(RECONNECT_MS * 4 ** reconnects++, signal);
+            if (signal?.aborted) continue;
             tap = this.tap(runId, String(cursor));
             reattached = true;
             continue;
           }
+          // Back here after a status-only approval was answered: its status may not have moved on yet.
+          if (settledBefore) await pause(STATUS_POLL_MS, signal);
+          settledBefore = true;
           next = await this.settle(runId, signal);
+          if (signal?.aborted) continue;
           if (!next) throw new HermesError("not_found", 404, "The run's result isn't available any more.");
           fromStatus = true;
           tap = new EventTap(async function* () {}, undefined, true);
@@ -479,19 +507,32 @@ export class HermesLanguageModel implements LanguageModelV4 {
 
   /**
    * The run's outcome from its status when its events can't be read: polls until it ends or asks for approval, and
-   * turns that into the matching event.
+   * turns that into the matching event. Reading the status is safe to repeat, so a brief outage is waited out.
    */
   private async settle(runId: string, signal?: AbortSignal): Promise<HermesEvent | null> {
     const deadline = Date.now() + (this.ctx.approvalTimeoutSec + 600) * 1000;
     let status: HermesRunStatus;
+    let failures = 0;
+    let failingSince = 0;
     for (;;) {
-      status = await getRun(this.ctx.target, runId).catch((err) => {
-        if (err instanceof HermesError && err.code === "not_found") return { run_id: runId, status: "unknown" };
-        throw err;
-      });
-      if (TERMINAL.has(status.status) || status.status === "waiting_for_approval" || status.status === "unknown") break;
-      if (signal?.aborted || Date.now() > deadline) return null;
-      await new Promise((r) => setTimeout(r, 1000));
+      if (signal?.aborted) return null;
+      try {
+        status = await getRun(this.ctx.target, runId, signal);
+        failures = 0;
+      } catch (err) {
+        if (signal?.aborted) return null;
+        if (err instanceof HermesError && err.code === "not_found") return null;
+        if (!(err instanceof HermesError) || !TRANSIENT.has(err.code)) throw err;
+        if (!failures) failingSince = Date.now();
+        const wait = Math.min(STATUS_RETRY_MS * 2 ** failures++, STATUS_RETRY_MAX_MS);
+        if (Date.now() + wait > Math.min(failingSince + STATUS_OUTAGE_MS, deadline)) throw err;
+        await pause(wait, signal);
+        continue;
+      }
+      // An approval without its details can't be shown: keep polling until it has them or the run moves on.
+      if (TERMINAL.has(status.status) || (status.status === "waiting_for_approval" && status.approval) || status.status === "unknown") break;
+      if (Date.now() > deadline) return null;
+      await pause(STATUS_POLL_MS, signal);
     }
     if (status.status === "unknown") return null;
     if (status.status === "waiting_for_approval" && status.approval) return { ...status.approval, event: "approval.request" };

@@ -37,7 +37,7 @@ import { newWebhookSecret, nextCronRun, openWebhookSecret } from "@/lib/routines
 import { queueRoutineRun } from "@/lib/routines/admission";
 import { requirePrincipal } from "@/lib/session";
 import { getSetting } from "@/lib/settings";
-import { mcpInputValidator } from "@/lib/mcp/input";
+import { acceptsUnlistedArguments, mcpInputSchema, mcpInputValidator } from "@/lib/mcp/input";
 import { canEditBot, lockEditableBot, serviceConfigHash } from "@/lib/bots/service";
 import { ServiceGrantInputSchema, validateConstraintSchema } from "@/lib/bots/service-policy";
 import { offeredTools } from "@/lib/mcp/servers";
@@ -327,7 +327,10 @@ export async function publishServiceBot(botId: string, revision: number, rawGran
         throw new HttpError(400, "Service grants require a tested, enabled, trusted connector with signed caller identity. Reload after connector changes.");
       const def = offeredTools(server).find((t) => t.name === grant.toolName);
       if (!def || toolHash(def) !== grant.toolHash) throw new HttpError(409, "The tool definition changed. Reload and review it.");
-      mcpInputValidator({ ...def.inputSchema, additionalProperties: false }, true);
+      if (acceptsUnlistedArguments(def.inputSchema))
+        throw new HttpError(400, `"${def.name}" accepts arguments that its top-level input schema doesn't list, so they can't be reviewed. Service bots can't use this tool.`);
+      try { mcpInputValidator(mcpInputSchema(def, true), true); }
+      catch { throw new HttpError(400, `"${def.name}" has an input schema that service bots don't support.`); }
       validateConstraintSchema(def, grant.constraints);
     }
     const next = { ...bot, revision: bot.revision + 1 };

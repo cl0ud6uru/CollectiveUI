@@ -6,6 +6,7 @@ import { db } from "@/db";
 import { aiApps, botTools, groups, mcpServers, toolGrants, type Bot, type McpServer, type Skill } from "@/db/schema";
 import { HttpError, listAccessibleMcpServers } from "@/lib/authz";
 import type { McpCaller } from "@/lib/mcp/client";
+import { cleanDescription } from "@/lib/mcp/hygiene";
 import type { IdentitySubject } from "@/lib/mcp/identity";
 import { nativeErrorText } from "@/lib/llm/native-errors";
 import { isAgentServer } from "@/lib/llm/catalog";
@@ -240,6 +241,11 @@ export async function buildToolset(ctx: AgentCtx): Promise<Toolset> {
           entries.push(entry);
         }
         closers.push(r.value.close);
+        const skipped = r.value.skipped ?? [];
+        if (skipped.length) {
+          const names = skipped.slice(0, 5).map((name) => `"${cleanDescription(name)}"`).join(", ");
+          warnings.push(`Some tools from "${servers[i].name}" were left out because their input format isn't supported: ${names}${skipped.length > 5 ? ` and ${skipped.length - 5} more` : ""}. Its other tools still work.`);
+        }
       } else {
         if (bot.executionMode === "service") throw r.reason;
         warnings.push(`"${servers[i].name}" is unavailable right now. ${nativeErrorText(r.reason)}`);

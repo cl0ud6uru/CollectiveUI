@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { eq, sql } from 'drizzle-orm';
-const f = vi.hoisted(() => ({ call: vi.fn(), epoch: 1 }));
+const f = vi.hoisted(() => ({ call: vi.fn(), epoch: 1, frame: undefined as unknown }));
 vi.mock('@/lib/settings', () => ({ getSetting: async () => ({ enabled: true, privateGateways: [] }) }));
 vi.mock('@/lib/remote-hermes/store', () => ({ remoteAccess: vi.fn() }));
 vi.mock('@/lib/remote-hermes/transport', () => ({ dashboardAddress: async () => ({ address: '93.184.216.34', family: 4 }) }));
@@ -13,7 +13,9 @@ vi.mock('@/lib/remote-hermes/socket', async original => {
   const actual = await original<typeof import('@/lib/remote-hermes/socket')>();
   return { ...actual, DashboardSocket: class {
     state = 'connected';
+    connectionEpoch = 1;
     call = f.call;
+    constructor(_target: unknown, frame: unknown) { f.frame = frame; }
     async callWithEpoch(...args: unknown[]) {
       // Capture the epoch that dispatched the RPC, not the epoch when its reply arrives.
       const epoch = f.epoch;
@@ -63,6 +65,23 @@ describe.skipIf(!enabled)('native Hermes reservations with real PostgreSQL locks
     await hub.refresh(await row());
     expect(hub.sessions.get(session)?.socketEpoch).toBe(8);
     expect((await row()).runtimeId).toBe('runtime');
+  });
+  it('applies a burst of socket frames in arrival order across pool connections', async () => {
+    const hub = nativeHub(owner, connection);
+    await hub.refresh(await row());
+    const send = (type: string, payload: Record<string, unknown>) =>
+      (f.frame as (frame: unknown, epoch: number) => void)({ jsonrpc: '2.0', method: 'event', params: { session_id: 'runtime', type, payload } }, 1);
+    for (let round = 0; round < 10; round++) {
+      for (let i = 0; i < 5; i++) {
+        send('tool.start', { tool_id: `${round}-${i}`, name: 'terminal' });
+        send('message.delta', { text: `${round}.${i} ` });
+        send('tool.complete', { tool_id: `${round}-${i}`, result: 'ok' });
+      }
+    }
+    const view = (): import('@/lib/remote-hermes/view').NativeSessionView => hub.sessions.get(session)!.view;
+    await vi.waitFor(() => expect(view().tools.filter(t => t.done)).toHaveLength(50), { timeout: 10_000 });
+    expect(view().partial).toBe(Array.from({ length: 50 }, (_, n) => `${Math.floor(n / 5)}.${n % 5} `).join(''));
+    expect(view().tools.map(t => t.id)).toEqual(Array.from({ length: 50 }, (_, n) => `${Math.floor(n / 5)}-${n % 5}`));
   });
   it('initializes reservation columns and rejects inconsistent queue states', async () => {
     expect(await row()).toMatchObject({ revision: 0, admissionRequestId: null, queueRequestId: null, queueStatus: null });

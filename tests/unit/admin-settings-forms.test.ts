@@ -213,6 +213,13 @@ describe("MCP editing and saved configuration tests", () => {
     expect(button(tree, "Enable").props.disabled).toBe(false);
   });
 
+  it("names tools a successful test can't use", async () => {
+    fixture.testMcp.mockResolvedValueOnce({ ok: true, result: "unchanged", tools: ["lookup", "set_code"], unsupported: ["set_code"] });
+    const { render } = await openMcp();
+    await click(button(render(), "Test saved server"));
+    expect(text(render())).toContain("1 can't be used because of an unsupported input format: set_code.");
+  });
+
   it.each(["response", "exception"])("retains the form and exposes an inline error for a failed test (%s)", async failure => {
     if (failure === "response") fixture.testMcp.mockResolvedValueOnce({ ok: false, error: "Gateway unavailable" });
     else fixture.testMcp.mockRejectedValueOnce(new Error("Gateway unavailable"));

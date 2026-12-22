@@ -28,6 +28,11 @@ import { Badge, Table, Td } from "./ui";
 
 type ToolView = { name: string; description: string; readOnly: boolean; destructive: boolean; widget?: boolean };
 
+/** Tools the server lists but bots can't use, so an admin learns it here and not from a chat. */
+function unsupportedText(names: string[] | undefined) {
+  return names?.length ? ` ${names.length} can't be used because of an unsupported input format: ${names.join(", ")}.` : "";
+}
+
 export type McpServerView = {
   id: string;
   name: string;
@@ -153,8 +158,8 @@ function ServerDialog({
       setTestFeedback(!result.ok
         ? { error: true, message: `Connection failed: ${result.error}` }
         : { error: false, message: result.result === "drift"
-          ? "The saved server's tool list changed. Review the changes below."
-          : `Saved configuration tested successfully. ${result.tools.length} ${result.tools.length === 1 ? "tool" : "tools"} available.` });
+          ? `The saved server's tool list changed. Review the changes below.${unsupportedText(result.unsupported)}`
+          : `Saved configuration tested successfully. ${result.tools.length} ${result.tools.length === 1 ? "tool" : "tools"} available.${unsupportedText(result.unsupported)}` });
       router.refresh();
     } catch (err) {
       setTestFeedback({ error: true, message: errorText(err, "Connection test failed. Try again.") });
@@ -579,6 +584,7 @@ export function McpAdmin({ servers, groups, sandboxIssue }: { servers: McpServer
         message = result.result === "drift"
           ? `${server.name}: the tool list changed. Open it to review.`
           : `${result.tools.length} tools: ${result.tools.slice(0, 8).join(", ")}${result.tools.length > 8 ? "…" : ""}`;
+        message += unsupportedText(result.unsupported);
       } else {
         await deleteMcpServer(server.id);
         message = `${server.name} deleted.`;

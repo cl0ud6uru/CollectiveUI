@@ -259,10 +259,14 @@ cannot bridge the cursor. This is source-contract verification, not a claim that
 an arbitrary deployed runtime has these capabilities.
 
 After transport/body failure or an early stream EOF, the provider may reconnect
-at most twice per consumption segment, using the last consumed numeric cursor.
+at most twice per consumption segment, using the last consumed numeric cursor,
+after a short wait (250 ms, then 1 s).
 Response-body failures are normalized to the same safe transport error as a
 failed fetch. Authentication/profile/protocol failures still surface. Native
-not-found falls directly back to status. Recovery never starts a new run, posts
+not-found falls directly back to status. Status reads that fail as unreachable,
+busy or a server error are repeated with doubling waits (500 ms up to 10 s) until
+one succeeds or two minutes of continuous failure pass, so a proxy reload does not
+fail a turn whose run keeps going; a refused key still fails at once. Recovery never starts a new run, posts
 an approval response, or changes the owned run ID. Stop continues targeting that
 same remote run during reconnection.
 
@@ -274,7 +278,13 @@ assume every Hermes release supports replay. A status-only approval pause saves
 that fact in its resume state and retains it in the parked tap. Continuation on
 the same or another worker remains status-only, preventing old tool/approval
 frames from being mapped again after a replay gap. Approval answers remain
-explicit once/deny choices.
+explicit once/deny choices. An approval read from status whose tool start was lost
+gets a call of its own, and a waiting status without approval details is polled.
+
+The Local/Docker controller writes a replay only as fast as its subscriber reads:
+a full socket pauses it at the cursor, and a subscriber that stays stalled for 30
+seconds is dropped and can continue from its last delivered event. Its run status
+includes the pending approval, so status recovery can show the approval card.
 
 Status fallback cannot restore lost tool details or reconstruct a missing text
 suffix after partial streaming. Existing mapper behavior preserves already
@@ -287,6 +297,7 @@ read-only and do not prove exactly-once upstream admission by themselves.
 mapper and language-model code through synthetic HTTP responses: cursor zero,
 body failure/EOF, duplicate text/tool frames, unsupported replay, gaps/truncation,
 retry bounds, single approvals, Stop, lost admission replies/stable turn keys and
-status-only approval recovery after worker restart. Eight stream regressions
+status-only approval recovery after worker restart, and outages during recovery
+(waited out, bounded, refused key, Stop). Eight stream regressions
 failed before the source changes. No production credentials, live dashboard,
 paid inference, browser session or deployment was used.

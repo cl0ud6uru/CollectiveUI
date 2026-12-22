@@ -411,9 +411,10 @@ function PromptCard({ prompt, busy, answer }: { prompt: NativePrompt; busy: bool
     {prompt.method === 'approval' ? <div className="flex gap-2"><Button disabled={busy} onClick={() => void answer({ choice: 'once' })}>Allow once</Button><Button variant="outline" disabled={busy} onClick={() => void answer({ choice: 'deny' })}>Deny</Button></div> : <>
       {prompt.questions.length ? prompt.questions.map(q => <label key={q.id} className="block space-y-2 text-sm">{q.question}<Input aria-label={q.question} value={answers[q.id] ?? ''} onChange={e => setAnswers(a => ({ ...a, [q.id]: e.target.value }))} list={`choices-${prompt.id}-${q.id}`} required /><datalist id={`choices-${prompt.id}-${q.id}`}>{q.choices.map(c => <option key={c} value={c} />)}</datalist></label>) : <>
         {prompt.method === 'vault.save_login' && <Input aria-label="Hermes login username" placeholder="Username" value={identifier} onChange={e => setIdentifier(e.target.value)} autoComplete="off" required />}
-        <Input aria-label={prompt.method === 'clarify' ? 'Answer Hermes' : 'Protected value for Hermes'} type={prompt.method === 'clarify' ? 'text' : 'password'} value={value} onChange={e => setValue(e.target.value)} autoComplete="off" required />
+        <Input aria-label={prompt.method === 'clarify' ? 'Answer Hermes' : 'Protected value for Hermes'} type={prompt.method === 'clarify' ? 'text' : 'password'} value={value} onChange={e => setValue(e.target.value)} autoComplete="off" list={prompt.method === 'clarify' && prompt.choices.length ? `choices-${prompt.id}` : undefined} required />
+        {prompt.method === 'clarify' && prompt.choices.length > 0 && <datalist id={`choices-${prompt.id}`}>{prompt.choices.map(c => <option key={c} value={c} />)}</datalist>}
       </>}
-      <div className="flex gap-2"><Button type="submit" disabled={busy}>Answer Hermes</Button><Button variant="outline" disabled={busy} onClick={() => { setValue(''); setIdentifier(''); void answer(prompt.method === 'clarify' ? { answers: {} } : { value: '' }); }}>Skip</Button></div>
+      <div className="flex gap-2"><Button type="submit" disabled={busy}>Answer Hermes</Button><Button variant="outline" disabled={busy} onClick={() => { setValue(''); setIdentifier(''); void answer(prompt.method !== 'clarify' ? { value: '' } : prompt.questions.length ? { answers: {} } : { answer: '' }); }}>Skip</Button></div>
       {prompt.method !== 'clarify' && <p className="text-xs text-muted">Sent only to this Hermes prompt. This portal does not save it.</p>}
     </>}
   </form>;
