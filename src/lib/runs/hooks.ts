@@ -4,7 +4,7 @@ import { db } from "@/db";
 import { bots, delegatedTasks, messages, routineRuns, routines } from "@/db/schema";
 import { afterRoutineTurn } from "@/lib/agent/routine-runner";
 import { rowToUIMessage, type PortalUIMessage } from "@/lib/chat/store";
-import type { AgentRun, AgentRunStatus } from "./types";
+import type { AgentRun, AgentRunStatus, ResumeState } from "./types";
 import { teamUsesNativeLearning } from '@/lib/hermes-team/learning';
 
 /** What a routine run records for a run that ended without success (the run's own error text when it has one). */
@@ -14,10 +14,15 @@ export function routineErrorFor(status: AgentRunStatus, error?: string | null): 
 }
 
 /**
- * The approval Inbox text for a pause on a Hermes approval: Hermes denies it by itself once its time limit passes
- * (the approval card's input carries `expires_in_s`). Undefined for other approvals (the default text applies).
+ * The approval Inbox text for a pause with a time limit: a native approval's own expiry (`expiry`), or Hermes', which
+ * denies it by itself once its limit passes (the approval card's input carries `expires_in_s`). Undefined for other
+ * approvals (the default text applies).
  */
-export function approvalBodyFor(routineName: string, message: PortalUIMessage | null): string | undefined {
+export function approvalBodyFor(routineName: string, message: PortalUIMessage | null, expiry?: { at: number; timezone: string }): string | undefined {
+  if (expiry) {
+    const by = new Date(expiry.at).toLocaleString("en-GB", { timeZone: expiry.timezone, dateStyle: "medium", timeStyle: "short" });
+    return `Routine "${routineName}" paused before a sensitive action. Open the conversation to allow or deny it by ${by} (${expiry.timezone}). If nobody answers by then, it is denied and this run ends.`;
+  }
   const pending = (message?.parts ?? []).filter((p) => isToolUIPart(p) && p.state === "approval-requested");
   const secs = pending
     .map((p) => (p as { input?: { expires_in_s?: unknown } }).input?.expires_in_s)
@@ -48,7 +53,7 @@ export async function afterRunTransition(run: AgentRun, status: AgentRunStatus, 
   const [rr] = await db.select({ id: routineRuns.id, routineId: routineRuns.routineId }).from(routineRuns).where(eq(routineRuns.id, run.routineRunId));
   if (!rr) return;
   const [routine] = await db
-    .select({ name: routines.name, notifyEmail: routines.notifyEmail, botId: routines.botId })
+    .select({ name: routines.name, notifyEmail: routines.notifyEmail, timezone: routines.timezone, botId: routines.botId })
     .from(routines)
     .where(eq(routines.id, rr.routineId));
   if (!routine) return;
@@ -60,6 +65,7 @@ export async function afterRunTransition(run: AgentRun, status: AgentRunStatus, 
     if (stored?.conversationId === run.conversationId) message = rowToUIMessage(stored);
   }
   const waiting = status === "waiting";
+  const native = (run.resumeState as ResumeState | null)?.native;
   await afterRoutineTurn({
     runId: rr.id,
     transition: { runId: run.id, segment: run.segment, status },
@@ -71,6 +77,6 @@ export async function afterRunTransition(run: AgentRun, status: AgentRunStatus, 
     pendingApproval: waiting,
     error: routineErrorFor(status, error),
     notifyEmail: routine.notifyEmail,
-    body: waiting ? approvalBodyFor(routine.name, message) : undefined,
+    body: waiting ? approvalBodyFor(routine.name, message, native && { at: native.deadlineAt, timezone: routine.timezone }) : undefined,
   });
 }

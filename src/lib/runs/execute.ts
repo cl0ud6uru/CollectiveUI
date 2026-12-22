@@ -10,7 +10,7 @@
 import type { UIMessageChunk } from "ai";
 import { and, eq, ne } from "drizzle-orm";
 import { db } from "@/db";
-import { agentRuns, conversations, delegatedTasks, messages, type AiApp } from "@/db/schema";
+import { agentRuns, conversations, delegatedTasks, messages, routineRuns, routines, type AiApp } from "@/db/schema";
 import { afterAssistantSaved, hasPendingApproval, saveAssistantMessage, type PersistTurnInput } from "@/lib/agent/persist";
 import { runTurn, type TurnResult } from "@/lib/agent/run";
 import { resolveTurnTarget } from "@/lib/agent/target";
@@ -21,7 +21,7 @@ import { enqueueRun } from "@/lib/jobs";
 import { nativeErrorText } from "@/lib/llm/native-errors";
 import { decideFinal, finalErrorText } from "./decide";
 import { RunEventWriter } from "./events";
-import { nativeContinuationExhausted, NATIVE_BUDGET_EXHAUSTED } from "./native-budget";
+import { nativeContinuationExhausted, NATIVE_BUDGET_EXHAUSTED, openApprovalWindow } from "./native-budget";
 import { afterRunTransition } from "./hooks";
 import { loadHermesRunContext } from "./hermes-context";
 import { hermesAdmissionRecorder } from "./hermes-admission";
@@ -159,6 +159,8 @@ async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortContro
   };
   const leafOnlyFrom = [run.parentMessageId, run.messageId].filter((x): x is string => !!x);
   let outcome: Outcome | undefined;
+  /** When execution stopped for an approval (saving and settling the pause isn't execution time). */
+  let pausedAt = 0;
   let writer: RunEventWriter | undefined;
   let turn: TurnResult;
 
@@ -170,7 +172,8 @@ async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortContro
     const abort = ac.signal.aborted ? abortKindOf(ac.signal.reason) : undefined;
     const pendingApproval = hasPendingApproval(input.responseMessage);
     // An exhausted native turn cannot present an answerable approval or send an approval notification.
-    const expired = pendingApproval && turn.native && nativeContinuationExhausted({ native: turn.native });
+    pausedAt = Date.now();
+    const expired = pendingApproval && turn.native && nativeContinuationExhausted({ native: turn.native }, pausedAt);
     const turnError = end.error ?? (expired ? NATIVE_BUDGET_EXHAUSTED : undefined);
     const status = decideFinal({ abort, error: turnError, pendingApproval, pendingTasks: !!turn.native?.taskIds.length });
     if (!status) return; // lease lost: whoever holds the run now saves it
@@ -210,6 +213,7 @@ async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortContro
       ...setup,
       background: cfg.background,
       interactive: run.executionMode !== "async_delegate",
+      timezone: await routineTimezone(run),
       abortSignal: ac.signal,
       run: handle,
       responseMessageId: run.messageId,
@@ -281,7 +285,7 @@ async function executeSegmentBody(run: AgentRun, holder: string, ac: AbortContro
       return { run: finished, message: cancelled.message, error: null };
     }
     const finished = o.status === "waiting"
-      ? await pauseRunTx(tx, run, holder, turn.native ? { ...(saved ?? {}), native: turn.native } : saved, closing)
+      ? await pauseRunTx(tx, run, holder, turn.native ? { ...(saved ?? {}), native: openApprovalWindow(run, turn.native, pausedAt) } : saved, closing)
       : await finalizeRunTx(tx, run.id, { status: ["running"], holder }, { status: o.status as FinalStatus, error: o.error, closing });
     return finished && { run: finished, message: o.message, error: o.error };
   });
@@ -317,6 +321,14 @@ async function pump(stream: ReadableStream<UIMessageChunk>, writer: RunEventWrit
     clearTimeout(cut);
     ac.signal.removeEventListener("abort", armCut);
   }
+}
+
+/** The configured time zone of a routine's run. */
+async function routineTimezone(run: AgentRun): Promise<string | undefined> {
+  if (!run.routineRunId) return undefined;
+  const [rr] = await db.select({ routineId: routineRuns.routineId }).from(routineRuns).where(eq(routineRuns.id, run.routineRunId));
+  const [routine] = rr ? await db.select({ timezone: routines.timezone }).from(routines).where(eq(routines.id, rr.routineId)) : [];
+  return routine?.timezone;
 }
 
 /** Re-authorizes the run's user, chat, bot and app, and loads the history the turn continues. */

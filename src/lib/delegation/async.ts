@@ -12,6 +12,7 @@ import { enqueueRun } from "@/lib/jobs";
 import { lockUserRuns } from "@/lib/runs/lock";
 import { appendEventsTx, notifyRun } from "@/lib/runs/log";
 import { runHost } from "@/lib/runs/host";
+import { openApprovalWindow } from "@/lib/runs/native-budget";
 import { getRun } from "@/lib/runs/state";
 import { isFinal, type AgentRun, type ResumeState } from "@/lib/runs/types";
 import { resultHead, taskResult } from "./execute";
@@ -159,8 +160,10 @@ export async function reconcileAsyncParent(parentId: string): Promise<void> {
     await updateMessageParts(parent.conversationId, message, {}, tx);
     if (approval) {
       // Validate task receipts before switching to the separate, human-approval pause.
-      await tx.update(agentRuns).set({ status: "waiting" }).where(eq(agentRuns.id, parent.id));
+      const resumeState = { ...(next.resumeState ?? {}), native: openApprovalWindow(parent, { ...native, taskIds: [] }) };
+      await tx.update(agentRuns).set({ status: "waiting", resumeState }).where(eq(agentRuns.id, parent.id));
       next.status = "waiting";
+      next.resumeState = resumeState;
       await appendEventsTx(tx, parent.id, next.segment, [{ kind: "segment-end" }]);
     }
     await notifyRun(tx, { r: parent.id, k: approval ? "t" : "q" });

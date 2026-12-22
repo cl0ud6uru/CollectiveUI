@@ -14,6 +14,11 @@ export const MAX_PATH = 4096;
 export const MAX_ENV_KEYS = 32;
 export const MAX_ENV_VALUE = 4096;
 
+/** The longest command a workspace may be configured to run. */
+export const MAX_EXEC_SECONDS = 3600;
+/** run-agent's own timer fires this much after sandboxd's, as a backstop. */
+export const EXEC_GRACE_SECONDS = 5;
+
 export class TemplateError extends Error {}
 
 const noNul = (s: string, what: string, max: number) => {
@@ -52,7 +57,7 @@ export function workspaceExec(i: { execId: string; command: string; cwd?: string
     "--id",
     i.execId,
     "--timeout",
-    int(i.timeoutSec, "timeout", 1, 3600),
+    int(i.timeoutSec, "timeout", 1, MAX_EXEC_SECONDS + EXEC_GRACE_SECONDS),
     "--cwd",
     i.cwd ? noNul(i.cwd, "cwd", MAX_PATH) : ".",
     ...env,

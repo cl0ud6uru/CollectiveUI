@@ -43,8 +43,12 @@ export type ResumeState = {
   appAction?: { instanceId: string; actionId: string; sessionVersion: number };
   /** Earliest time another sweeper may retry settling this expired approval. */
   approvalExpiryRetryAt?: number;
-  /** Native continuation budget and the exact durable assignments this segment awaits. */
-  native?: { deadlineAt: number; sessionVersion: number; stepsUsed: number; maxSteps: number; taskIds: string[]; background?: boolean };
+  /**
+   * Native continuation budget and the exact durable assignments this segment awaits. `remainingMs` is set only while a
+   * routine waits for a person: `deadlineAt` is then the approval's own expiry, and `remainingMs` the execution time
+   * left, which the answer turns back into a deadline (see native-budget.ts).
+   */
+  native?: { deadlineAt: number; remainingMs?: number; sessionVersion: number; stepsUsed: number; maxSteps: number; taskIds: string[]; background?: boolean };
   /**
    * The Hermes run behind this portal run. Recorded as soon as it starts (`runId` only, so a run that ends abnormally
    * can be stopped), and in full at each approval pause: `segment` is the pause's portal segment, which tells a stream
@@ -135,6 +139,8 @@ export const runConfig = () => ({
   /** Chat segment timeout; routines use ROUTINE_TIMEOUT_MS. */
   runTimeoutMs: env("RUN_TIMEOUT_MS", 30 * 60_000),
   routineTimeoutMs: env("ROUTINE_TIMEOUT_MS", 10 * 60_000),
+  /** How long a native routine's approval stays open. The wait doesn't use up the routine's execution time. */
+  routineApprovalTimeoutMs: env("ROUTINE_APPROVAL_TIMEOUT_MS", 24 * 3600_000),
   /** Paused provider streams (Hermes) a worker keeps open at most, and for how long at most. */
   maxHeld: env("RUN_MAX_HELD", 50),
   holdMaxMs: env("RUN_HOLD_MAX_MS", 3600_000),

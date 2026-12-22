@@ -18,6 +18,13 @@ const opts = {
 };
 
 describe("instruction sections", () => {
+  it("adds a routine's local date and zone next to UTC, as per-turn text", () => {
+    const sections = buildInstructionSections({ ...opts, background: true, timezone: "Pacific/Auckland", now: new Date("2026-10-01T19:00:00Z") });
+    const text = sections.find((s) => s.text.includes("Current date"))!;
+    expect(text.kind).toBe("dynamic");
+    expect(text.text).toContain("2026-10-01T19:00:00.000Z (UTC). This routine's time zone is Pacific/Auckland, where it is now Friday, 2 October 2026 at 08:00.");
+  });
+
   it("builds the same single string as before (original order)", () => {
     expect(buildInstructions(opts)).toBe(
       [

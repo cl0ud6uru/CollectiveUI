@@ -13,10 +13,11 @@ export function nextCronRun(cron: string, timezone: string, from = new Date()): 
     throw new Error("Scheduled times must be at least five minutes apart.");
   const next = expression.next().toDate();
   // A forward clock change can compress otherwise-safe wall-clock slots. Fresh
-  // iterators start at the candidate itself: neither gap is the wait from `from`.
-  const previous = CronExpressionParser.parse(cron, { currentDate: next, tz: timezone }).prev().toDate();
+  // iterators look around the candidate itself: neither gap is the wait from `from`.
+  // Both go forward, because prev() fails when a clock change skips the slot before `next` (midnight in Havana).
+  const firstWithin5Min = CronExpressionParser.parse(cron, { currentDate: new Date(+next - 300_000), tz: timezone }).next().toDate();
   const following = CronExpressionParser.parse(cron, { currentDate: next, tz: timezone }).next().toDate();
-  if (+next - +previous < 300_000 || +following - +next < 300_000)
+  if (+firstWithin5Min < +next || +following - +next < 300_000)
     throw new Error("Scheduled times must be at least five minutes apart, including clock changes.");
   return next;
 }

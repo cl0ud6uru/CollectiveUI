@@ -69,7 +69,7 @@ class FixtureOperator(deploy.Operator):
         # Most updater-flow tests use synthetic revisions; Git ancestry has dedicated tests below.
         return True
 
-    def command(self, arguments, *, manifest=None, output=None, input_file=None, timeout=600):
+    def command(self, arguments, *, manifest=None, output=None, input_file=None, timeout=600, step=None):
         self.calls.append(("command", tuple(arguments)))
         if arguments[:3] == ["docker", "compose", "version"]:
             return "Docker Compose version test"
@@ -895,6 +895,101 @@ class AutoRemoveRaceTests(unittest.TestCase):
                 raise AssertionError("A stopped helper already being removed must not be stopped/removed again")
         with tempfile.TemporaryDirectory() as temporary:
             RemovingOperator(temporary, PROJECT, NAMESPACE).stop_helpers()
+
+
+class StepTimeoutTests(unittest.TestCase):
+    def run_recorded(self, action, *, expire=None, data_timeout=7200):
+        """Runs the real commands of one operation with the subprocess replaced; returns [(arguments, timeout)]."""
+        calls = []
+
+        def run(arguments, *, timeout, **kwargs):
+            calls.append((arguments, timeout))
+            if expire and expire in arguments:
+                raise subprocess.TimeoutExpired(arguments, timeout)
+            if kwargs["stdout"] is not subprocess.PIPE:
+                kwargs["stdout"].write(b"synthetic archive")
+            return subprocess.CompletedProcess(arguments, 0, stdout=b"[]", stderr=b"")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            operator = deploy.Operator(temporary, PROJECT, NAMESPACE, timeout=1800, data_timeout=data_timeout)
+            operator.state.mkdir(mode=0o700)
+            operator.operation = "synthetic"
+            with patch.object(deploy.subprocess, "run", side_effect=run), patch.object(deploy, "verify_archive"):
+                action(operator)
+        return calls
+
+    def limits(self, calls, word):
+        return [timeout for arguments, timeout in calls if word in arguments]
+
+    def test_backup_uses_the_data_timeout(self):
+        calls = self.run_recorded(lambda op: op.backup(manifest(), op.state / "backup-1"))
+        self.assertEqual(self.limits(calls, "pg_dump"), [7200])
+        self.assertEqual(self.limits(calls, "pg_restore"), [7200])
+        self.assertEqual(self.limits(calls, "run"), [7200])
+
+    def test_data_steps_name_themselves_when_they_time_out(self):
+        for word, step in (("pg_dump", "Database backup"), ("run", "Uploads backup")):
+            with self.subTest(step=step), self.assertRaisesRegex(
+                    deploy.DeploymentError, f"^{step} timed out after 7200 seconds; .*--data-timeout"):
+                self.run_recorded(lambda op: op.backup(manifest(), op.state / "backup-1"), expire=word)
+        with self.assertRaisesRegex(deploy.DeploymentError, r"^Image download \(web\) timed out"):
+            self.run_recorded(lambda op: op.image_ids(manifest()), expire="pull")
+
+    def test_inspection_keeps_the_short_limit(self):
+        calls = self.run_recorded(lambda op: op.command(["docker", "info"]))
+        self.assertEqual(calls[0][1], 600)
+        with self.assertRaisesRegex(deploy.DeploymentError, "^Docker command timed out after 600 seconds; inspect"):
+            self.run_recorded(lambda op: op.command(["docker", "info"]), expire="info")
+
+    def test_migration_and_restore_use_the_data_timeout(self):
+        class TimedOperator(FixtureOperator):
+            def compose(self, release, *args, **kwargs):
+                self.steps.append((kwargs.get("step"), kwargs.get("timeout")))
+                return super().compose(release, *args, **kwargs)
+
+            def helper(self, release, service, *args, **kwargs):
+                self.steps.append((kwargs.get("step"), kwargs.get("timeout")))
+                return super().helper(release, service, *args, **kwargs)
+
+            def backup(self, release, destination):
+                destination.mkdir(mode=0o700)
+                (destination / "database.dump").write_bytes(b"synthetic")
+                with tarfile.open(destination / "uploads.tar.gz", "w:gz") as archive:
+                    archive.addfile(tarfile.TarInfo("note.txt"))
+                return {name: deploy.file_sha256(destination / name) for name in ("database.dump", "uploads.tar.gz")}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            operator = TimedOperator(temporary)
+            operator.steps = []
+            operator.data_timeout = 7200
+            operator.env_file.write_text("synthetic")
+            with operator.locked():
+                deploy.atomic_json(operator.current_path, manifest(PREVIOUS_REVISION))
+                operator.apply(manifest())
+                self.assertIn(("Database migration", 7200), operator.steps)
+                receipt = next(operator.state.glob("backup-*"))
+                operator.rollback(True, receipt)
+            for step in ("Database restore", "Uploads restore"):
+                self.assertIn((step, 7200), operator.steps)
+
+    def test_timed_out_migration_stops_both_services_and_keeps_the_journal(self):
+        class ExpiringOperator(FixtureOperator):
+            def helper(self, release, service, *args, **kwargs):
+                if service == "migrate":
+                    raise deploy.DeploymentError(f"{kwargs['step']} timed out")
+                return super().helper(release, service, *args, **kwargs)
+
+            def backup(self, release, destination):
+                destination.mkdir(mode=0o700)
+                return {}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            operator = ExpiringOperator(temporary)
+            operator.env_file.write_text("synthetic")
+            with operator.locked(), self.assertRaisesRegex(deploy.DeploymentError, "^Database migration timed out"):
+                operator.apply(manifest())
+            self.assertEqual(deploy.read_json(operator.journal_path)["phase"], "migration-started")
+            self.assertGreaterEqual(operator.calls.count(("stop_helpers",)), 2)
 
 
 class PrivateDiagnosticsTests(unittest.TestCase):

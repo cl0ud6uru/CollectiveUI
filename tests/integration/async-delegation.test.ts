@@ -237,6 +237,11 @@ suite("native asynchronous delegation: real Postgres and local model", () => {
     const parent = (await getRun(setup.run.id))!;
     expect(parent).toMatchObject({ status: "waiting", segment: 1 });
     expect(parent.resumeState).toMatchObject({ native: { taskIds: [], stepsUsed: 1 } });
+    // Reaching the approval through a delegated task opens the same separate approval window as a direct pause.
+    const window = (parent.resumeState as { native: { deadlineAt: number; remainingMs?: number } }).native;
+    expect(window.remainingMs).toBeGreaterThan(0);
+    expect(window.remainingMs).toBeLessThanOrEqual(60_000);
+    expect(window.deadlineAt).toBeGreaterThan(Date.now() + 23 * 3_600_000);
     const [message] = await db.select().from(schema.messages).where(eq(schema.messages.id, parent.messageId));
     expect(JSON.stringify(message.parts)).toContain("Stored specialist result");
     expect(JSON.stringify(message.parts)).not.toContain("no longer authorized");

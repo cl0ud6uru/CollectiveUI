@@ -8,7 +8,7 @@ import type { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { tokenFingerprint } from '@/personal-codex/contracts';
-import type { PersistTurnInput } from '@/lib/agent/persist';
+import { saveAssistantMessage, type PersistTurnInput } from '@/lib/agent/persist';
 import type { TurnOptions } from '@/lib/agent/run';
 
 const fixture = vi.hoisted(() => ({ client: null as PGlite | null, siwcFingerprint: null as string | null,
@@ -592,6 +592,99 @@ describe('Codex native app-server harness (local protocol fixtures, no live infe
     expect((await db.select().from(schema.codexThreads))[0].tokenTotals?.inputTokens).toBe(21);
     expect(seen.filter(call => call.method === 'thread/start')).toHaveLength(1);
     expect(seen.filter(call => call.method === 'thread/resume')).toHaveLength(2);
+  });
+  describe('a retained thread after a stopped or failed reply', () => {
+    const text = (id: string, role: 'user' | 'assistant', value: string) => ({ id, role, parts: [{ type: 'text' as const, text: value }] });
+    const inputs = () => seen.filter(s => s.method === 'turn/start').map(s => (s.params.input as { text: string }[])[0].text);
+    const thread = async () => (await db.select().from(schema.codexThreads))[0];
+    /** One answered turn, then a second question ready to run in the same chat. */
+    async function answered() {
+      await managedConnection();
+      const first = await options('alice');
+      await db.insert(schema.messages).values({ id: first.opts.history[0].id, conversationId: first.opts.conversation.id, role: 'user', parts: first.opts.history[0].parts });
+      const reply = await consume(first.opts);
+      expect(reply.result.error).toBeUndefined();
+      await saveAssistantMessage(first.saved[0]);
+      await db.update(schema.agentRuns).set({ status: 'succeeded' }).where(eq(schema.agentRuns.id, first.runId));
+      return { conversation: first.opts.conversation, history: [...first.opts.history, reply.result.responseMessage] };
+    }
+    async function ask(conversation: TurnOptions['conversation'], suffix: string, history: TurnOptions['history']) {
+      const next = await options('alice', suffix);
+      next.opts.conversation = conversation; next.opts.history = history;
+      await db.update(schema.agentRuns).set({ conversationId: conversation.id }).where(eq(schema.agentRuns.id, next.runId));
+      return next;
+    }
+    async function stopWhileThinking(conversation: TurnOptions['conversation'], history: TurnOptions['history']) {
+      mode = 'hold';
+      const next = await ask(conversation, 'stopped', history), stop = new AbortController();
+      next.opts.abortSignal = stop.signal;
+      const running = consume(next.opts);
+      await until(async () => heldTurns.length === 1);
+      stop.abort();
+      const cancelled = await running;
+      expect(cancelled.result.responseMessage.parts).toEqual([]);
+      await saveAssistantMessage(next.saved[0]);
+      expect(await db.select().from(schema.messages).where(eq(schema.messages.id, next.opts.responseMessageId!))).toEqual([]);
+      await db.update(schema.agentRuns).set({ status: 'cancelled' }).where(eq(schema.agentRuns.id, next.runId));
+      mode = 'normal';
+    }
+    it.each(['a new message', 'a regenerated reply'])('continues with %s after a stop before any output', async kind => {
+      const { conversation, history } = await answered();
+      const stopped = [...history, text('u2', 'user', 'Second question')];
+      await stopWhileThinking(conversation, stopped);
+      expect((await thread()).lastMessageId).toBe('u2');
+      const next = await ask(conversation, 'next', kind === 'a new message' ? [...stopped, text('u3', 'user', 'Third question')] : stopped);
+      expect((await consume(next.opts)).result.error).toBeUndefined();
+      expect(inputs().at(-1)).toBe(kind === 'a new message' ? 'Third question' : 'Second question');
+      expect((await thread()).lastMessageId).toBe(next.opts.responseMessageId);
+      expect(seen.filter(s => s.method === 'thread/start')).toHaveLength(1);
+    });
+    it('includes a question whose run was stopped in the queue', async () => {
+      const { conversation, history } = await answered();
+      const next = await ask(conversation, 'next', [...history, text('u2', 'user', 'Queued question'), text('u3', 'user', 'Third question')]);
+      expect((await consume(next.opts)).result.error).toBeUndefined();
+      expect(inputs().at(-1)).toContain(JSON.stringify([{ role: 'user', text: 'Queued question' }, { role: 'user', text: 'Third question' }]));
+    });
+    it('continues after a reply that holds only an error note', async () => {
+      const { conversation, history } = await answered();
+      const next = await ask(conversation, 'next', [...history, text('u2', 'user', 'Failed question'),
+        { id: 'failed', role: 'assistant', parts: [{ type: 'data-run-error', data: { message: 'Unavailable' } }] }, text('u3', 'user', 'Third question')]);
+      expect((await consume(next.opts)).result.error).toBeUndefined();
+    });
+    it('continues past a spoken voice line that Codex never wrote', async () => {
+      const { conversation, history } = await answered();
+      const next = await ask(conversation, 'next', [...history,
+        { id: 'ack', role: 'assistant', metadata: { voiceSessionId: 'voice' } as never, parts: [{ type: 'text', text: 'Let me check' }] }, text('u2', 'user', 'Run the tests')]);
+      expect((await consume(next.opts)).result.error).toBeUndefined();
+      expect(inputs().at(-1)).toBe('Run the tests');
+    });
+    it('starts a new native thread when the first turn never reached Codex', async () => {
+      await managedConnection();
+      const next = await options('alice');
+      const runtime = await callerRuntime('alice', 'chatgpt_subscription', { synchronize: true });
+      const { runtimeBinding } = await import('@/lib/codex/binding');
+      await db.insert(schema.codexThreads).values({ conversationId: next.opts.conversation.id, userId: 'alice', binding: runtimeBinding(runtime), appId: next.opts.app.id, threadId: 'never-used' });
+      next.opts.history = [text('u1', 'user', 'First question'), text('u2', 'user', 'Second question')];
+      expect((await consume(next.opts)).result.error).toBeUndefined();
+      expect(seen.some(s => s.method === 'thread/resume')).toBe(false);
+      expect(inputs()[0]).toContain('First question');
+      expect((await thread()).threadId).toBe('thread-alice');
+    });
+    it('still refuses another branch, account or bot revision after a stop', async () => {
+      const { conversation, history } = await answered();
+      const stopped = [...history, text('u2', 'user', 'Second question')];
+      await stopWhileThinking(conversation, stopped);
+      const refused = async (suffix: string, path: TurnOptions['history']) =>
+        expect(runCodexTurn((await ask(conversation, suffix, path)).opts)).rejects.toThrow('conversation branch');
+      const u3 = text('u3', 'user', 'Third question');
+      const runs = async () => db.update(schema.agentRuns).set({ status: 'failed' }).where(eq(schema.agentRuns.status, 'running'));
+      await refused('edited', [...history, text('u2-edited', 'user', 'Edited question')]); await runs();
+      await refused('foreign-answer', [...stopped, text('a2', 'assistant', 'Not from this thread'), u3]); await runs();
+      await db.update(schema.codexThreads).set({ appId: 'codex:older-revision' });
+      await refused('revision', [...stopped, u3]); await runs();
+      await db.update(schema.codexThreads).set({ appId: (await ask(conversation, 'app', stopped)).opts.app.id, binding: 'another-account' }); await runs();
+      await refused('account', [...stopped, u3]);
+    });
   });
   it('requires the caller’s explicit decline for native escalation and never grants expanded permissions', async () => {
     await managedConnection(); mode = 'approval';

@@ -41,8 +41,10 @@ export async function selectMemories(opts: {
     rest = await q
       .select(cols)
       .from(memories)
-      .where(and(scope, eq(memories.pinned, false), sql`${memories.embedding} is not null`))
-      .orderBy(sql`${memories.embedding} <=> ${`[${vec[0].join(",")}]`}::vector`)
+      .where(and(scope, eq(memories.pinned, false), sql`vector_dims(${memories.embedding}) = ${vec[0].length}`))
+      // Vectors from an earlier embedding model may have another size, and comparing those is an error. SQL doesn't
+      // promise that the filter runs first; CASE does.
+      .orderBy(sql`case when vector_dims(${memories.embedding}) = ${vec[0].length} then ${memories.embedding} <=> ${`[${vec[0].join(",")}]`}::vector end`)
       .limit(remaining);
   }
   if (rest.length < remaining) {

@@ -203,7 +203,7 @@ export async function runGroupTurn(opts: {
           for (const warning of toolset.warnings) writer.write({ type: "data-notice", data: { message: warning }, transient: true });
           const memories = useMemory
             ? await selectMemories({ userId: principal.user.id, botId: bot.id, query: userText, limit: 10, conversationId: conversation.id, usage: usageScope }).catch(
-                error => { if (error instanceof NativeRunBudgetError) throw error; return []; },
+                error => { if (error instanceof NativeRunBudgetError) throw error; nativeErrorText(error); return []; },
               )
             : [];
           const others = members.filter((m) => m.bot.id !== bot.id);

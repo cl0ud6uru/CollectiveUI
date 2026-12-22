@@ -26,6 +26,8 @@ export type InstructionOptions = {
   /** The workspace's description, when the bot has workspace tools. */
   workspace?: string;
   now?: Date;
+  /** A routine's own time zone: its local date and time are given alongside UTC. */
+  timezone?: string;
 };
 
 export function buildInstructionSections(opts: InstructionOptions): InstructionSection[] {
@@ -90,7 +92,9 @@ export function buildInstructionSections(opts: InstructionOptions): InstructionS
       "## Background run\nYou are running a scheduled routine with no one watching live. Complete the task end to end and finish with a concise report of what you did and anything that needs the user's attention.",
     );
   }
-  dynamic(`The user's name is ${opts.userName}. Current date and time: ${now.toISOString()} (UTC).`);
+  dynamic(`The user's name is ${opts.userName}. Current date and time: ${now.toISOString()} (UTC).${opts.timezone
+    ? ` This routine's time zone is ${opts.timezone}, where it is now ${now.toLocaleString("en-GB", { timeZone: opts.timezone, dateStyle: "full", timeStyle: "short" })}. Use this local date and time for "today" and other relative dates.`
+    : ""}`);
   stable("Format answers with Markdown when helpful (headings, lists, tables, fenced code blocks with a language).");
   return out;
 }

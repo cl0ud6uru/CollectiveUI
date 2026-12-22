@@ -25,18 +25,21 @@ export async function commitVoiceBatch(p: Principal, input: VoiceBatch) {
   if (existing) return { messageId: existing.messageId, status: existing.status };
   const fragments = orderedFragments(input.fragments);
   if (input.delegate && !fragments.some(f => f.role === "user" && f.text.trim())) throw new HttpError(400, "No spoken request is ready yet.");
-  const lines: { role: "user" | "assistant"; text: string }[] = [];
+  const lines: { id: string; role: "user" | "assistant"; text: string }[] = [];
   for (const f of fragments) {
     // Full-duplex acknowledgments can interrupt the user's fragments. Keep the complete
     // utterance together: Hermes consumes the newest user message, not every fragment.
     const speaker = lines.find(line => line.role === f.role);
     if (speaker) speaker.text += f.text;
-    else lines.push({ role: f.role, text: f.text });
+    else lines.push({ id: identity(p.user.id, conv.id, input.batchId, String(lines.length)), role: f.role, text: f.text });
   }
   if (!lines.length) return { messageId: null, status: "saved" };
   if (input.delegate && target.app.provider === "hermes" && lines.some(line => line.role === "user" && parseHermesInput(line.text).kind === "command"))
     throw new HttpError(400, "Use the chat command menu for Hermes slash controls. No bot request was started.");
-  const ids = lines.map((_, i) => identity(p.user.id, conv.id, input.batchId, String(i)));
+  const ids = lines.map(line => line.id);
+  // The bot answers the newest message, so a delegated request ends with the user's words even when the voice
+  // assistant acknowledged them ("Let me check") before delegating.
+  if (input.delegate) lines.sort((a, b) => Number(a.role === "user") - Number(b.role === "user"));
   const fingerprint = identity(JSON.stringify({ ...input, delegate: undefined }));
   await db.transaction(async tx => {
     await lockUserRuns(tx, p.user.id);
@@ -49,15 +52,15 @@ export async function commitVoiceBatch(p: Principal, input: VoiceBatch) {
     if (await activeRunOf(conv.id, tx)) throw new RunBusyError();
     const current = await getOwnedConversation(p, conv.id, tx);
     let parent = current.currentLeafId;
-    for (let i = 0; i < lines.length; i++) {
-      await insertMessage(conv.id, { id: ids[i], role: lines[i].role, parts: [{ type: "text", text: lines[i].text }],
+    for (const line of lines) {
+      await insertMessage(conv.id, { id: line.id, role: line.role, parts: [{ type: "text", text: line.text }],
         metadata: { voiceSessionId: input.sessionId, voiceFingerprint: fingerprint } }, parent, {}, tx);
-      parent = ids[i];
+      parent = line.id;
     }
     await setCurrentLeaf(conv.id, parent!, {}, tx);
   });
   if (!input.delegate) return { messageId: null, status: "saved" };
-  const parentId = ids.at(-1)!;
+  const parentId = lines.at(-1)!.id;
   const [current] = await db.select().from(conversations).where(eq(conversations.id, conv.id));
   if (current.currentLeafId !== parentId) {
     const run = await runOfMessage(replyId);

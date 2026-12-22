@@ -4,6 +4,13 @@ import { graphFetch } from "@/lib/auth/entra";
 import type { AgentCtx, ToolEntry } from "../types";
 
 type GraphList<T> = { value: T[] };
+type GraphTime = { dateTime: string; timeZone?: string };
+
+/** Graph sends the time without an offset and names its zone separately (UTC unless the request asks for another). */
+const eventTime = (t: GraphTime) => {
+  const time = t.dateTime.replace(/\.\d+$/, "");
+  return !t.timeZone || t.timeZone === "UTC" ? `${time}Z` : `${time} (${t.timeZone})`;
+};
 
 /** Microsoft 365 connector using the signed-in user's delegated Entra token (acts as the user). */
 export function m365Tools(ctx: AgentCtx): ToolEntry[] {
@@ -38,20 +45,22 @@ export function m365Tools(ctx: AgentCtx): ToolEntry[] {
       name: "m365_calendar",
       key: "m365",
       tool: tool({
-        description: "List the user's calendar events between two ISO date-times.",
+        description: "List the user's calendar events between two ISO date-times (include a UTC offset; without one they are read as UTC). Event times ending in Z are UTC: convert them to the user's time zone when you know it, else say they are UTC. All-day events have dates only, and their end date is the day after the last day.",
         inputSchema: z.object({ start: z.string(), end: z.string() }),
         execute: async ({ start, end }, { abortSignal }) => {
           abortSignal?.throwIfAborted();
-          const r = await graphFetch<GraphList<{ subject: string; start: { dateTime: string }; end: { dateTime: string }; location?: { displayName: string }; organizer?: { emailAddress: { name: string } }; webLink: string }>>(
+          const r = await graphFetch<GraphList<{ subject: string; isAllDay?: boolean; start: GraphTime; end: GraphTime; location?: { displayName: string }; organizer?: { emailAddress: { name: string } }; webLink: string }>>(
             uid,
-            `/me/calendarView?startDateTime=${encodeURIComponent(start)}&endDateTime=${encodeURIComponent(end)}&$top=50&$select=subject,start,end,location,organizer,webLink&$orderby=start/dateTime`,
+            `/me/calendarView?startDateTime=${encodeURIComponent(start)}&endDateTime=${encodeURIComponent(end)}&$top=50&$select=subject,isAllDay,start,end,location,organizer,webLink&$orderby=start/dateTime`,
             { signal: abortSignal },
           );
           return {
             events: r.value.map((e) => ({
               subject: e.subject,
-              start: e.start.dateTime,
-              end: e.end.dateTime,
+              // An all-day event is a calendar date, not a moment: converting its midnight could move it to another day.
+              ...(e.isAllDay
+                ? { allDay: true, start: e.start.dateTime.slice(0, 10), end: e.end.dateTime.slice(0, 10) }
+                : { start: eventTime(e.start), end: eventTime(e.end) }),
               location: e.location?.displayName,
               organizer: e.organizer?.emailAddress.name,
               link: e.webLink,
