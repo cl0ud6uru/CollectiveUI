@@ -36,6 +36,7 @@ export type HermesRunStatus = {
   runtime?: { provider?: string; model?: string };
   error?: string;
   approval?: HermesEvent;
+  pending_controls?: Array<Record<string, unknown>>;
 };
 
 export type HermesErrorCode = "unreachable" | "unauthorized" | "profile_missing" | "busy" | "not_found" | "rejected" | "server" | "protocol" | "run_failed";
@@ -227,14 +228,14 @@ export async function* runEvents(t: HermesTarget, runId: string, opts: { signal?
 }
 
 /** "resolved", or "not_pending" when Hermes already settled it (timed out, answered elsewhere, run stopped). */
-export async function answerApproval(t: HermesTarget, runId: string, requestId: string, choice: "once" | "deny"): Promise<"resolved" | "not_pending"> {
+export async function answerApproval(t: HermesTarget, runId: string, requestId: string, choice: "once" | "deny", executionGeneration?: number): Promise<"resolved" | "not_pending"> {
   const res = await call(t, `/v1/runs/${encodeURIComponent(runId)}/approval`, {
     method: "POST",
-    body: JSON.stringify({ choice, request_id: requestId }),
+    body: JSON.stringify({ choice, request_id: requestId, execution_generation: executionGeneration }),
   });
   if (res.status === 409 || res.status === 404) return "not_pending";
-  await json(res);
-  return "resolved";
+  const reply = await json<{ status?: string } | null>(res);
+  return reply?.status === "already_resolved" ? "not_pending" : "resolved";
 }
 
 /** Asks Hermes to stop the run; a run that already ended is fine. */

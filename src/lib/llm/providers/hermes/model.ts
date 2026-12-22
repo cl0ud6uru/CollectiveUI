@@ -342,7 +342,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
       for (const a of mine) {
         if (!a.approved) mapper.denied(a.toolCallId);
         // "not_pending" (Hermes' timeout, or answered twice) isn't an error: the run's own events say what happened.
-        answered.set(a.toolCallId, await answerApproval(target, runId, a.requestId, a.approved ? "once" : "deny"));
+        answered.set(a.toolCallId, await answerApproval(target, runId, a.requestId, a.approved ? "once" : "deny", a.executionGeneration));
       }
     } catch (err) {
       // Hermes couldn't take the answer (unreachable, key changed): this turn fails, so don't leave the run waiting.
@@ -433,7 +433,7 @@ export class HermesLanguageModel implements LanguageModelV4 {
         if (step.approval && !interactive) {
           // Nobody can answer here: deny, and let Hermes carry on (its tool shows up as blocked).
           out(step.parts.filter((p) => p.type !== "tool-approval-request"));
-          await answerApproval(target, runId, step.approval.requestId, "deny").catch(() => {});
+          await answerApproval(target, runId, step.approval.requestId, "deny", step.approval.executionGeneration).catch(() => {});
           continue;
         }
         out(step.parts);
@@ -489,12 +489,17 @@ export class HermesLanguageModel implements LanguageModelV4 {
         if (err instanceof HermesError && err.code === "not_found") return { run_id: runId, status: "unknown" };
         throw err;
       });
-      if (TERMINAL.has(status.status) || status.status === "waiting_for_approval" || status.status === "unknown") break;
+      if (status.status === "waiting_for_approval") {
+        const approval = status.approval ?? (Array.isArray(status.pending_controls)
+          ? status.pending_controls.find((prompt) => prompt?.kind === "approval")
+          : undefined);
+        if (approval) return { ...approval, event: "approval.request" };
+      }
+      if (TERMINAL.has(status.status) || status.status === "unknown") break;
       if (signal?.aborted || Date.now() > deadline) return null;
       await new Promise((r) => setTimeout(r, 1000));
     }
     if (status.status === "unknown") return null;
-    if (status.status === "waiting_for_approval" && status.approval) return { ...status.approval, event: "approval.request" };
     return { ...status, event: `run.${status.status}` } as HermesEvent;
   }
 }
