@@ -610,6 +610,45 @@ final class ChatRecoveryTests: XCTestCase {
         XCTAssertEqual(fixture.postCount, 0)
     }
 
+    func testStarterIsSentWithoutTouchingTheTypedDraft() async {
+        let model = chat()
+        model.composerText = "My unsent draft"
+        model.sendStarter("Plan my week")
+        XCTAssertEqual(model.composerText, "My unsent draft")
+        XCTAssertEqual(model.messages.last?.plainText, "Plan my week")
+        await waitUntil { !model.isStreaming && !model.needsMessageStatusCheck }
+        XCTAssertEqual(fixture.postCount, 1)
+        XCTAssertEqual(fixture.user?.plainText, "Plan my week")
+        XCTAssertEqual(model.composerText, "My unsent draft")
+    }
+
+    func testUnavailableStarterExplainsWhyAndLeavesTheComposerAlone() {
+        for errorText in [nil, "Upload failed"] {
+            let model = chat()
+            model.composerText = "My unsent draft"
+            model.attachments = [.init(id: UUID(), filename: "report.pdf", mediaType: "application/pdf", progress: 0,
+                uploaded: nil, errorText: errorText)]
+            model.sendStarter("Plan my week")
+            XCTAssertNotNil(model.alertMessage)
+            XCTAssertEqual(model.composerText, "My unsent draft")
+            XCTAssertEqual(model.attachments.count, 1)
+            XCTAssertTrue(model.messages.isEmpty)
+        }
+        XCTAssertEqual(fixture.postCount, 0)
+    }
+
+    func testCommandStarterKeepsTheTypedDraft() async {
+        var target = TargetOption(kind: "bot", id: "hermes", name: "Hermes")
+        target.hermes = true
+        let model = ChatModel(app: app, conversationId: "chat-a", newChatTarget: target)
+        model.composerText = "My unsent draft"
+        model.sendStarter("/status")
+        await waitUntil { fixture.commandBodies.count == 1 && !model.isExecutingCommand }
+        XCTAssertEqual(fixture.commandBodies.first?["text"], "/status")
+        XCTAssertEqual(model.composerText, "My unsent draft")
+        XCTAssertEqual(fixture.postCount, 0)
+    }
+
     func testExhaustedResumeBudgetKeepsRunningStateAndAllowsExplicitReconnect() async {
         fixture.runningReply = true
         let model = chat()

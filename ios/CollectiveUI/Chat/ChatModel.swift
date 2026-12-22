@@ -93,6 +93,9 @@ final class ChatModel {
     var isStreaming: Bool = false
     var isStopping: Bool = false
     private(set) var hasDetachedReply = false
+    /// Set while a detached reply waits for delegated tasks. The server closes its stream then, so there is
+    /// nothing to reconnect to until the run continues.
+    private(set) var waitingRun: RunInfo?
     private(set) var inlineError: String? = nil
     // Status reads recover transport errors, never server failures or confirmed rejections.
     private enum ErrorRecovery { case status, stopped, none }
@@ -168,6 +171,8 @@ final class ChatModel {
     @ObservationIgnored private var streamTask: Task<Void, Never>? = nil
     @ObservationIgnored private var streamingMessageId: String? = nil
     @ObservationIgnored private var autoResumeBudget: Int = 2
+    @ObservationIgnored private var taskPoll: Task<Void, Never>?
+    @ObservationIgnored var taskPollInterval: Duration = .seconds(2)
     @ObservationIgnored private var isActive: Bool = false
     #if os(iOS)
     @ObservationIgnored private var voiceStartTask: Task<Void, Never>?
@@ -232,13 +237,20 @@ final class ChatModel {
 
     var statusLabel: String {
         switch avatarActivity {
-        case .working: return hasDetachedReply ? "Reply still running" : "Working…"
+        case .working:
+            if isWaitingForTasks { return "Waiting for delegated tasks" }
+            return hasDetachedReply ? "Reply still running" : "Working…"
         case .approval: return "Waiting for your approval"
         case .attention: return "Needs attention"
         case .unavailable: return "Unavailable"
         case .idle: return target?.label ?? "Ready"
         }
     }
+
+    var isWaitingForTasks: Bool { waitingRun != nil }
+
+    /// A waiting reply has no stream, but Stop still cancels it and its tasks on the server.
+    var canStop: Bool { isStreaming || isWaitingForTasks }
 
     var hasComposerContent: Bool {
         let hasText = !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -251,7 +263,14 @@ final class ChatModel {
     }
 
     var canSend: Bool {
-        return sessionClient != nil && conversationState.persistenceIssue == nil && !needsMessageStatusCheck && !hasDetachedReply && !isStreaming && !isExecutingCommand && !isLoading && loadError == nil && target != nil && !isReadOnly && !isUnavailable && !isUploading && !attachments.contains(where: { $0.errorText != nil }) && hasComposerContent
+        return canSubmit && hasComposerContent
+    }
+
+    private var hasFailedAttachment: Bool { attachments.contains(where: { $0.errorText != nil }) }
+
+    /// Everything a send needs apart from its content, which a starter brings itself.
+    private var canSubmit: Bool {
+        return sessionClient != nil && conversationState.persistenceIssue == nil && !needsMessageStatusCheck && !hasDetachedReply && !isStreaming && !isExecutingCommand && !isLoading && loadError == nil && target != nil && !isReadOnly && !isUnavailable && !isUploading && !hasFailedAttachment
     }
 
     var canRegenerate: Bool {
@@ -335,6 +354,8 @@ final class ChatModel {
         } else if !isStreaming {
             await load(showSpinner: false)
         }
+        // A failed refresh leaves the known wait in place; keep watching it.
+        if isWaitingForTasks { pollWaitingTasks() }
         await loadCommandCatalog()
         #if DEBUG
         await runDemoSendIfNeeded()
@@ -428,6 +449,7 @@ final class ChatModel {
         #endif
         snapshotRequest = UUID()
         isLoading = false
+        stopTaskPolling()
         commandTask?.cancel()
         if isStreaming {
             // The server keeps generating; the reply is resumed when the chat is opened again.
@@ -459,16 +481,62 @@ final class ChatModel {
             guard snapshotRequest == request, streamGeneration == generation, app.api === api, !Task.isCancelled else { return }
             apply(snapshot)
             recoverInlineError(snapshot)
-            if snapshot.resume && !conversationState.preventsResume(in: messages) && isActive && !isStreaming && autoResumeBudget > 0 {
-                autoResumeBudget -= 1
-                resume()
-            }
+            resumeAutomatically()
         } catch {
             guard snapshotRequest == request, streamGeneration == generation, app.api === api, !Task.isCancelled else { return }
             if !error.isUnauthorized && !error.isCancellation {
                 if messages.isEmpty { loadError = error.localizedDescription }
                 else { showInlineError("Couldn't refresh this conversation. \(error.localizedDescription)", recovery: .status) }
             }
+        }
+    }
+
+    private func resumeAutomatically() {
+        guard hasDetachedReply, !isWaitingForTasks, isActive, !isStreaming, autoResumeBudget > 0 else { return }
+        autoResumeBudget -= 1
+        resume()
+    }
+
+    /// Watches the saved run while it waits for delegated tasks. Read-only task chats are already
+    /// reloaded by `refreshDelegatedApprovals()`.
+    private func pollWaitingTasks() {
+        guard isActive, !isReadOnly, taskPoll == nil else { return }
+        let interval = taskPollInterval
+        taskPoll = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                await self.refreshWaitingTasks()
+            }
+        }
+    }
+
+    private func stopTaskPolling() {
+        taskPoll?.cancel()
+        taskPoll = nil
+    }
+
+    private func refreshWaitingTasks() async {
+        guard let api = sessionClient else {
+            stopTaskPolling()
+            return
+        }
+        guard isWaitingForTasks, !isStreaming, !isStopping, !needsMessageStatusCheck, !isCheckingMessageStatus else { return }
+        // Yield to any other snapshot, stream or Stop that starts during this read.
+        let request = snapshotRequest
+        let generation = streamGeneration
+        // The next poll retries a failed read.
+        guard let snapshot = try? await api.snapshot(conversationId: conversationId),
+              sessionClient === api, snapshotRequest == request, streamGeneration == generation,
+              !isStopping, !Task.isCancelled else { return }
+        recoverInlineError(snapshot)
+        guard snapshot.waitingRun != waitingRun else { return }
+        apply(snapshot)
+        if hasDetachedReply {
+            resumeAutomatically()
+        } else {
+            // Applying the final reply cancelled this poll, so the shell needs its own task.
+            Task { await app.refreshShell() }
         }
     }
 
@@ -519,6 +587,14 @@ final class ChatModel {
         let isFirstTranscript = messages.isEmpty
         messages = conversationState.reconcileStoppedReplies(in: snapshot.displayedThread())
         hasDetachedReply = snapshot.resume && !conversationState.preventsResume(in: messages)
+        waitingRun = hasDetachedReply ? snapshot.waitingRun : nil
+        if isWaitingForTasks {
+            // The next segment is new work, not another attempt at the stream that just ended.
+            autoResumeBudget = 2
+            pollWaitingTasks()
+        } else {
+            stopTaskPolling()
+        }
         // Decisions are transient UI state; the server snapshot owns approval status.
         approvalDecisions = [:]
         requestScroll(isFirstTranscript ? .initial : .content)
@@ -599,15 +675,34 @@ final class ChatModel {
     // MARK: - Sending
 
     func send() {
-        guard canSend, let api = sessionClient else { return }
-        let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSend else { return }
+        submit(composerText, isStarter: false)
+    }
+
+    /// Sends a conversation starter without touching the typed draft.
+    func sendStarter(_ text: String) {
+        if isUploading {
+            alertMessage = "Wait for your files to finish uploading, then try again."
+            return
+        }
+        if hasFailedAttachment {
+            alertMessage = "Remove the file that couldn't be uploaded, then try again."
+            return
+        }
+        guard canSubmit else { return }
+        submit(text, isStarter: true)
+    }
+
+    private func submit(_ source: String, isStarter: Bool) {
+        guard let api = sessionClient else { return }
+        let draft = source.trimmingCharacters(in: .whitespacesAndNewlines)
         if ComposerCommands.isControl(draft, target: target) {
             guard attachments.isEmpty else {
                 commandError = "Remove attachments before running a command. Your draft and files have been kept."
                 return
             }
             isExecutingCommand = true
-            commandTask = Task { await executeCommand(draft) }
+            commandTask = Task { await executeCommand(draft, preservesDraft: isStarter) }
             return
         }
         let text = ComposerCommands.messageText(draft, target: target)
@@ -643,10 +738,11 @@ final class ChatModel {
             }
         }
 
-        let pending = PendingChatSubmission(messageId: message.id, text: composerText, attachments: attachments, body: .object(body))
+        // `text` is what a rejected send returns to the composer; a starter never came from it.
+        let pending = PendingChatSubmission(messageId: message.id, text: isStarter ? "" : source, attachments: attachments, body: .object(body))
         pendingDraft = pending
         needsMessageStatusCheck = true
-        composerText = ""
+        if !isStarter { composerText = "" }
         attachments = []
         // One atomic snapshot holds the immutable request and an empty next composer.
         // Otherwise a relaunch between this save and the later stream flush could
@@ -654,7 +750,7 @@ final class ChatModel {
         // All staging is synchronous on MainActor; a failed save restores the UI
         // before returning, and no network stream has been constructed yet.
         guard conversationState.flush() else {
-            composerText = pending.text
+            if !isStarter { composerText = pending.text }
             attachments = pending.attachments
             pendingDraft = nil
             needsMessageStatusCheck = false
@@ -666,11 +762,6 @@ final class ChatModel {
         requestScroll(.sent)
 
         startStream(api.streamChat(body: .object(body)), reducer: UIMessageStreamReducer(messageId: IDGenerator.make()), existingMessageId: nil)
-    }
-
-    func sendStarter(_ text: String) {
-        composerText = text
-        send()
     }
 
     /// Regenerate only the latest reply to its direct user prompt.
@@ -697,7 +788,7 @@ final class ChatModel {
 
     /// Re-attaches to a reply that is still running on the server.
     func resume() {
-        guard !isStreaming, !needsMessageStatusCheck, hasDetachedReply, let api = sessionClient else { return }
+        guard !isStreaming, !needsMessageStatusCheck, hasDetachedReply, !isWaitingForTasks, let api = sessionClient else { return }
         startStream(api.resumeStream(conversationId: conversationId), reducer: UIMessageStreamReducer(messageId: IDGenerator.make()), existingMessageId: nil, resuming: true)
     }
 
@@ -735,7 +826,8 @@ final class ChatModel {
     }
 
     func stop() {
-        guard sessionClient != nil, isStreaming, !isStopping else { return }
+        guard sessionClient != nil, canStop, !isStopping else { return }
+        let wasWaiting = isWaitingForTasks
         isStopping = true
         let answeredId = answeredUserMessageId()
         let hadReplyIdentity = streamingMessageId != nil
@@ -745,7 +837,7 @@ final class ChatModel {
         let generation = streamGeneration
         let operation = UUID()
         conversationState.stopOperation = operation
-        let replyId = streamingMessageId ?? "stopped-" + IDGenerator.make()
+        let replyId = streamingMessageId ?? (wasWaiting ? lastAssistantMessageId : nil) ?? "stopped-" + IDGenerator.make()
         let api = sessionClient
         let id = conversationId
         Task {
@@ -761,7 +853,7 @@ final class ChatModel {
                         throw APIError.invalidResponse
                     }
                     self.conversationState.stopOperation = nil
-                    if let answeredId, self.isStreaming || generation != self.streamGeneration {
+                    if let answeredId, self.isStreaming || wasWaiting || generation != self.streamGeneration {
                         self.conversationState.markStopped(messageId: replyId, parentId: answeredId)
                         self.messages = self.conversationState.reconcileStoppedReplies(in: self.messages)
                     }
@@ -771,6 +863,8 @@ final class ChatModel {
                     if self.pendingDraft?.messageId == answeredId { self.pendingDraft = nil }
                     self.needsMessageStatusCheck = false
                     self.hasDetachedReply = false
+                    self.waitingRun = nil
+                    self.stopTaskPolling()
                     self.conversationState.flush()
                 } catch {
                     if self.conversationState.stopOperation == operation { self.conversationState.stopOperation = nil }
@@ -784,6 +878,10 @@ final class ChatModel {
             task?.cancel()
             self.isStopping = false
             self.stopRequestedFor = nil
+            // No stream ends here, so read the outcome. The tasks may also have finished before Stop arrived.
+            guard wasWaiting, self.isActive else { return }
+            await self.load(showSpinner: false)
+            await self.app.refreshShell()
         }
     }
 
@@ -870,6 +968,8 @@ final class ChatModel {
         isStopping = false
         isStreaming = true
         hasDetachedReply = false
+        waitingRun = nil
+        stopTaskPolling()
         #if os(iOS)
         app.liveActivities.observe(conversationId: conversationId, replace: true)
         #endif
@@ -1012,10 +1112,7 @@ final class ChatModel {
             submittedApproval = false
             needsMessageStatusCheck = false
             recoverInlineError(snapshot)
-            if snapshot.resume && !conversationState.preventsResume(in: messages) && isActive && autoResumeBudget > 0 {
-                autoResumeBudget -= 1
-                resume()
-            }
+            resumeAutomatically()
         } catch {
             guard snapshotRequest == request, streamGeneration == generation, app.api === api, !Task.isCancelled else { return }
             guard pendingDraft?.messageId == pendingId else {
@@ -1037,7 +1134,7 @@ final class ChatModel {
         guard let pending = pendingDraft else { return }
         messages.removeAll { $0.id == pending.messageId }
         // Preserve anything the user typed while the request was in flight.
-        composerText = composerText.isEmpty ? pending.text : pending.text + "\n\n" + composerText
+        composerText = [pending.text, composerText].filter { !$0.isEmpty }.joined(separator: "\n\n")
         attachments = pending.attachments + attachments
         pendingDraft = nil
         conversationState.flush()

@@ -28,10 +28,14 @@ struct DesktopToolView: View {
                 Text(error).font(.callout).foregroundStyle(PortalTheme.danger).lineLimit(4).textSelection(.enabled)
             }
             if part.phase == .awaitingApproval, let input = part.input {
-                Text(input.prettyPrinted()).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                if let fields = ApprovalField.fields(for: input), !fields.isEmpty {
+                    ForEach(fields) { field in detail(field.label, field.value) }
+                } else {
+                    Text(input.prettyPrinted()).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                }
             }
             DisclosureGroup("Action Details") {
-                if part.phase != .awaitingApproval, let input = part.input { detail("Input", input.prettyPrinted()) }
+                if let input = part.input { detail("Input", input.prettyPrinted()) }
                 if let output = part.output { detail("Output", output.prettyPrinted()) }
                 if let error = part.failureText { detail("Error", error) }
                 if let reason = part.approval?.reason { detail("Reason", reason) }

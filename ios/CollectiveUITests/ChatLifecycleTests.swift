@@ -236,6 +236,17 @@ final class ChatLifecycleTests: XCTestCase {
         XCTAssertFalse(chat.messages.contains { $0.role == .user })
     }
 
+    func testRejectedStarterLeavesTheTypedDraftUnchanged() async {
+        prepare(.reject)
+        let chat = ChatModel(app: app, conversationId: "chat-a", newChatTarget: target)
+        chat.composerText = "My unsent draft"
+        chat.sendStarter("Plan my week")
+        await waitUntil { !chat.isStreaming }
+        XCTAssertNotNil(chat.inlineError)
+        XCTAssertEqual(chat.composerText, "My unsent draft")
+        XCTAssertFalse(chat.messages.contains { $0.role == .user })
+    }
+
     func testStopBeforeFirstOutputSurvivesSnapshotAndReconstructedChat() async {
         prepare(.emptyStream)
         let chat = ChatModel(app: app, conversationId: "chat-a", newChatTarget: target)

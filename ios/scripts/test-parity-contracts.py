@@ -17,6 +17,20 @@ class ParityContracts(unittest.TestCase):
         model = source('CollectiveUI/Chat/ChatModel.swift')
         self.assertIn('executeCommand("/status", preservesDraft: true)', model)
 
+    def test_both_apps_offer_stop_instead_of_reconnect_while_tasks_run(self):
+        mac = ROOT.parent / 'macos/CollectiveUI'
+        for recovery in [source('CollectiveUI/Chat/ChatView.swift'), (mac / 'Chat/DesktopRecoveryView.swift').read_text()]:
+            waiting = recovery.index('if model.isWaitingForTasks {')
+            self.assertLess(waiting, recovery.index('} else if model.hasDetachedReply', waiting))
+        self.assertIn('if model.canStop { model.stop() } else { send() }', source('CollectiveUI/Chat/ComposerView.swift'))
+        self.assertIn('if model.canStop {', (mac / 'Chat/DesktopComposerView.swift').read_text())
+        self.assertIn('workspace?.chat?.canStop != true', (mac / 'App/DesktopCommands.swift').read_text())
+
+    def test_both_bot_openers_report_the_conversation_they_opened(self):
+        opened = 'app.botConversationOpened(id, for: .bot(botId: botId, kind: kind, nonce: nonce))'
+        self.assertIn(opened, source('CollectiveUI/Views/MainView.swift'))
+        self.assertIn(opened, (ROOT.parent / 'macos/CollectiveUI/Views/DesktopBotOpener.swift').read_text())
+
     def test_navigation_and_demo_evidence_are_complete(self):
         sidebar = source('CollectiveUI/Views/SidebarView.swift')
         self.assertIn('navigationAction("Home"', sidebar)

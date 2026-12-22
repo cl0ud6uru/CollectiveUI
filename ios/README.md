@@ -79,7 +79,10 @@ Group conversations require status confirmation instead of offering that retry.
 
 Automatic stream reconnection is bounded. If the server is still working after
 that budget, the bot status reads **Reply still running**. Tap **Reconnect to reply**
-to reattach. A confirmed Stop retains the stopped turn across navigation.
+to reattach. While a bot waits for delegated tasks there is no stream to reattach:
+the status reads **Waiting for delegated tasks**, **Stop** stays available, and the
+open chat checks the saved run every two seconds and continues when the tasks
+finish. These checks do not use the reconnection budget. A confirmed Stop retains the stopped turn across navigation.
 If Stop finds no run, returns an invalid outcome, or precedes the first server reply
 identity, the app retains the original submission and checks its status before
 another send. Conversation-level cancellation counts alone cannot prove that a
@@ -134,6 +137,11 @@ The app uses OAuth-style PKCE inside `ASWebAuthenticationSession`. This works wi
 The device appears in the server session list under its device name. Signing out revokes the token (`DELETE /api/mobile/v1/session`) and clears the Keychain. Any `401` response also signs the app out.
 
 ## Mobile website parity and settings
+
+Approval cards list each value the tool will receive before Approve and Deny, and an
+empty model chat offers the website's four suggested prompts, which fill the composer
+without sending. The inbox lists chats waiting for approval first; the server adds them.
+Admin navigation and bot editing stay on the website.
 
 Design authority: `src/app/globals.css`, `src/components/sidebar/sidebar.tsx`,
 `src/components/chat/chat.tsx`, `composer.tsx`, `message.tsx`, `chat.module.css`,

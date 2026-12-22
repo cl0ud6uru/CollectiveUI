@@ -38,7 +38,7 @@ struct DesktopCommands: Commands {
             Button("Stop Reply") { workspace?.chat?.stop() }
                 .keyboardShortcut(".", modifiers: .command)
                 .disabled(workspace?.chat == nil || workspace?.chat?.isStopping == true ||
-                    workspace?.chat?.isStreaming != true)
+                    workspace?.chat?.canStop != true)
             Button("Check Message Status") {
                 if let chat = workspace?.chat { Task { await chat.checkMessageStatus() } }
             }

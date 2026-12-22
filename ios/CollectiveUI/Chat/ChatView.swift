@@ -387,7 +387,10 @@ struct ChatView: View {
                             .accessibilityHint("Retries the saved request without creating a duplicate message.")
                     }
                 }
-                if model.hasDetachedReply && !model.needsMessageStatusCheck {
+                if model.isWaitingForTasks {
+                    ProgressView("Waiting for delegated tasks…").font(.footnote)
+                        .accessibilityIdentifier("chat.waitingForTasks")
+                } else if model.hasDetachedReply && !model.needsMessageStatusCheck {
                     Text("The reply is still running on the server.").font(.footnote)
                     Button("Reconnect to reply") { model.resume() }
                         .buttonStyle(.bordered).frame(minHeight: 44)
@@ -472,6 +475,26 @@ struct EmptyChatView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(PortalTheme.surfaceSecondary)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 8)
+            } else if model.target?.kind == "app", !model.isReadOnly, !model.isUnavailable {
+                // Openers for a plain chat only fill the composer, so the person finishes the sentence before sending.
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
+                    ForEach(HomeSuggestion.all) { suggestion in
+                        Button {
+                            model.composerText = HomeSuggestion.draft(byAdding: suggestion, to: model.composerText)
+                        } label: {
+                            Text(suggestion.label)
+                                .font(.callout)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .padding(.horizontal, 8)
                                 .background(
                                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                                         .fill(PortalTheme.surfaceSecondary)

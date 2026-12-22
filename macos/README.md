@@ -68,14 +68,15 @@ without changing anything. No XcodeGen or third-party app frameworks are needed.
   inspector of current tools and server bot activity. The server remains responsible
   for admission, approval identity, policy enforcement and access control.
 - **Enter** sends; **Shift+Enter** inserts a newline. **⌘Return** remains an alternate
-  Send shortcut. **⌘.** stops an attached stream,
+  Send shortcut. **⌘.** stops an attached stream or a reply waiting for delegated tasks,
   **⌘N** opens New Chat, **⌥⌘I** toggles the inspector, **⌘,** opens Settings, and
   **⌘0** shows the main window while Settings remains open. Native
   sidebar commands and System/Light/Dark appearance are provided.
 - Drafts flush on navigation, focus loss and ordinary quit. Interrupted requests
   keep the original body/message ID and preserve a newer composer draft. Status
   checks, bounded resume, explicit reconnect and safe original-request retry use
-  the existing recovery rules. Stop before admission remains unconfirmed until
+  the existing recovery rules. A reply waiting for delegated tasks shows
+  **Waiting for delegated tasks** and continues by itself when they finish. Stop before admission remains unconfirmed until
   the server supplies evidence. New chats absent from the server list remain
   discoverable through **Saved Drafts & Recovery** after relaunch.
   Accepted conversations retain an establishment marker so reopening the window's
@@ -298,6 +299,10 @@ native attachments/import/download/inbox; the remaining avatar types;
 voice, microphone and dictation; full website settings/admin parity; transcript
 pagination; app icon, localization and distribution packaging; broader macOS UI
 regressions.
+
+An approval card lists each value the tool will receive, like the web and iPhone; the
+raw input stays under the tool details. The Mac app has no inbox and no suggested
+prompts, so waiting chats show only through their status and an empty chat stays plain.
 
 Uploaded references in saved drafts remain intact, failed uploads block send, and
 the desktop can remove them, but a native attachment workflow is not complete.
