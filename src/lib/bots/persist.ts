@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { botAccess, botDelegates, botTools, botUserAccess, bots, codexBotConfigs, type Bot } from "@/db/schema";
+import { botAccess, botDelegates, botTools, botUserAccess, bots, codexBotConfigs, type ApprovalMode, type Bot, type BotToolConfig } from "@/db/schema";
 import type { Tx } from "@/db";
 import { HttpError } from "@/lib/authz";
 
@@ -51,6 +51,19 @@ export async function persistBotUpdate(tx: Tx, current: Bot, input: BotConfigInp
   return changed[0];
 }
 
+/**
+ * The per-tool settings a built-in group keeps when it is assigned again. An unchanged approval mode keeps them all.
+ * Changing it to "ask" or "smart" drops per-tool "auto" choices, which would still bypass the mode that was just approved.
+ * Choices to ask always stay.
+ */
+function keptToolConfig(previous: { approval: ApprovalMode; config: BotToolConfig | null } | undefined, approval: ApprovalMode): BotToolConfig | null {
+  if (!previous?.config?.approvals || previous.approval === approval || approval === "auto") return previous?.config ?? null;
+  const { approvals, ...rest } = previous.config;
+  const kept = Object.entries(approvals).filter(([, mode]) => mode !== "auto");
+  const config = { ...rest, ...(kept.length ? { approvals: Object.fromEntries(kept) } : {}) };
+  return Object.keys(config).length ? config : null;
+}
+
 /** Update only builtin groups while preserving separately managed MCP assignments on the bot. */
 export async function persistBotToolAssignments(tx: Tx, current: Bot, tools: { key: string; approval: "auto" | "ask" | "smart" }[], expectedRevision: number) {
   if (expectedRevision !== current.revision)
@@ -62,7 +75,8 @@ export async function persistBotToolAssignments(tx: Tx, current: Bot, tools: { k
     .where(and(eq(bots.id, current.id), eq(bots.revision, current.revision))).returning();
   if (!saved) throw new HttpError(409, "Bot configuration changed. Read it again and request fresh approval.");
   await tx.delete(botTools).where(eq(botTools.botId, current.id));
-  const rows = [...mcp, ...tools.map(tool => ({ botId: current.id, toolKey: tool.key, approval: tool.approval, config: null }))];
+  const rows = [...mcp, ...tools.map(tool => ({ botId: current.id, toolKey: tool.key, approval: tool.approval,
+    config: keptToolConfig(retained.find(row => row.toolKey === tool.key), tool.approval) }))];
   if (rows.length) await tx.insert(botTools).values(rows);
   const readback = await tx.select({ key: botTools.toolKey, approval: botTools.approval, config: botTools.config }).from(botTools).where(eq(botTools.botId, current.id));
   const normalize = (items: { key: string; approval: string; config: unknown }[]) =>

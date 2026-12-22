@@ -1,7 +1,7 @@
-import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
-  aiApps, appAccess, botAccess, botDelegates, botMcpGrants, bots, botTools, botUserAccess, groupMappings, groupMembers, groups,
+  aiApps, appAccess, botAccess, botDelegates, botMcpGrants, bots, botTools, botUserAccess, conversations, groupMappings, groupMembers, groups,
   mcpServers, providerConnections, routines, skills, users,
 } from "@/db/schema";
 import { resolvePrincipal, type Principal } from "@/lib/auth/groups";
@@ -16,7 +16,7 @@ import { groupRevision } from "./architect-people";
  * and selects explicit, non-secret columns: credentials are reported only as presence (hasKey, hasHeaders, ...).
  */
 
-const personalRuntimeHidden = (p: Principal) => sql`${aiApps.providerConfig}->'docker' is null or ${bots.ownerId} = ${p.user.id}`;
+const personalRuntimeHidden = (p: Principal) => or(sql`${aiApps.providerConfig}->'docker' is null`, eq(bots.ownerId, p.user.id));
 
 async function builtinIds() {
   const [architect, office, coordinator] = await Promise.all([getSetting("architectBot"), getSetting("officeBot"), getSetting("coordinator")]);
@@ -50,12 +50,13 @@ export async function adminListBots(p: Principal, opts: { query?: string; limit?
   assertAdmin(p);
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
   const q = opts.query?.trim();
+  const where = and(personalRuntimeHidden(p), q ? or(ilike(bots.name, `%${q}%`), ilike(bots.label, `%${q}%`)) : undefined);
   const [rows, ids, [{ total }]] = await Promise.all([
     db.select(botSummary).from(bots).innerJoin(users, eq(users.id, bots.ownerId)).leftJoin(aiApps, eq(aiApps.id, bots.appId))
-      .where(and(personalRuntimeHidden(p), q ? or(ilike(bots.name, `%${q}%`), ilike(bots.label, `%${q}%`)) : undefined))
+      .where(where)
       .orderBy(desc(bots.updatedAt)).limit(limit),
     builtinIds(),
-    db.select({ total: sql<number>`count(*)::int` }).from(bots).leftJoin(aiApps, eq(aiApps.id, bots.appId)).where(personalRuntimeHidden(p)),
+    db.select({ total: sql<number>`count(*)::int` }).from(bots).leftJoin(aiApps, eq(aiApps.id, bots.appId)).where(where),
   ]);
   return { total, shown: rows.length, bots: rows.map(r => botView(r, ids)) };
 }
@@ -89,6 +90,7 @@ export async function adminGetBot(p: Principal, botId: string) {
       group: t.key.startsWith("mcp:") ? `mcp:${servers.find(s => s.id === t.key.slice(4))?.name ?? "unknown server"}` : t.key,
       approval: t.approval,
       ...(t.config?.tools ? { selectedTools: t.config.tools } : {}),
+      ...(t.config?.approvals ? { toolApprovals: t.config.approvals } : {}),
     })),
     delegates, access: { groups: groupAccess, users: userAccess }, mcpGrants: grants, routines: botRoutines,
     skills: botSkills.map(skill => ({ ...skill, scope: skill.botId === botId ? "bot" as const : "shared" as const })),
@@ -133,9 +135,13 @@ export async function adminListUsers(p: Principal, opts: { query?: string; limit
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
   const q = opts.query?.trim();
   const where = q ? or(ilike(users.name, `%${q}%`), ilike(users.upn, `%${q}%`)) : undefined;
+  // A grouped join, not a raw correlated count: a single-table select strips users.id to id, which the subquery
+  // would then bind to conversations.id.
+  const chats = db.select({ userId: conversations.userId, total: count().as("chat_count") })
+    .from(conversations).groupBy(conversations.userId).as("user_chats");
   const [rows, [{ total }], groupRows, members, mappings] = await Promise.all([
-    db.select({ user: users, chats: sql<number>`(select count(*)::int from conversations c where c.user_id = ${users.id})` })
-      .from(users).where(where).orderBy(desc(users.lastLoginAt)).limit(limit),
+    db.select({ user: users, chats: sql<number>`coalesce(${chats.total}, 0)`.mapWith(Number) })
+      .from(users).leftJoin(chats, eq(chats.userId, users.id)).where(where).orderBy(desc(users.lastLoginAt)).limit(limit),
     db.select({ total: sql<number>`count(*)::int` }).from(users).where(where),
     db.select({ id: groups.id, name: groups.name, description: groups.description, isAdmin: groups.isAdmin, canCreateBots: groups.canCreateBots, createdAt: groups.createdAt }).from(groups).orderBy(asc(groups.name)),
     db.select({ groupId: groupMembers.groupId }).from(groupMembers),

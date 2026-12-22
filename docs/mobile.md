@@ -13,7 +13,7 @@ and history as on the web.
 - Streaming replies with Markdown, code blocks, reasoning and tool activity; Stop and Regenerate.
 - Tool approvals: approve or deny a pending action from the chat.
 - Image and document attachments (the same upload limits as the web).
-- Resuming a reply that was still running when the app was closed.
+- Resuming a reply that was still running when the app was closed, and following one that waits for delegated tasks.
 - Inbox: routine and task results and approval requests.
 - Hermes command picker and supported slash commands, including status and recovery controls; available commands come from the server.
 - On-device dictation into a draft, plus [fullscreen voice conversations](voice.md) when the server has an eligible voice connection.

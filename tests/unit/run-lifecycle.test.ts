@@ -605,3 +605,17 @@ describe("runTurn", () => {
     expect(h.resolveModel.mock.calls[0][1]).toMatchObject({ interactive: undefined, run: undefined });
   });
 });
+
+describe("a voice chat that opens with a spoken line", () => {
+  it("sends the model a history that starts with the user, and still titles the chat", async () => {
+    vi.clearAllMocks();
+    h.buildToolset.mockResolvedValue({ tools: {}, skills: [], delegates: [], approval: () => undefined, warnings: [], close: h.close });
+    useModel(streamOf(reply("Found them")));
+    await turn({
+      conversation: { id: "c1", userId: "u1", title: "New chat" } as never,
+      history: [{ id: "ack", role: "assistant", parts: [{ type: "text", text: "Let me check" }] }, userMsg] as never,
+    });
+    expect(model.doStreamCalls[0].prompt.filter((m) => m.role !== "system").map((m) => m.role)).toEqual(["user"]);
+    await vi.waitFor(() => expect(h.generateTitle).toHaveBeenCalled());
+  });
+});

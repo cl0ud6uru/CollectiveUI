@@ -176,6 +176,36 @@ describe('Docker Hermes security review regressions', () => {
     expect((await stat(config.socketPath)).isSocket()).toBe(true);
   });
 
+  it('accepts the integer nanocpu value Docker reports for every hundredth-CPU limit, and only that value', async () => {
+    let nanoCpus = 0;
+    const selected = BrokerConfig.parse({ ...config, network: 'none' });
+    const name = `${selected.namespace}-${runtimeKey('alice')}`;
+    class InspectedDriver extends DockerDriver {
+      protected async command(args: string[]) {
+        if (args[0] === 'container' && args[1] === 'ls') return 'owned-container-id\n';
+        if (args[0] !== 'inspect') throw new Error(`Unexpected Docker mutation: ${args[0]}`);
+        return JSON.stringify([{
+          Config: { Image: selected.image, Labels: { 'collective.owner': runtimeKey('alice'), 'collective.namespace': selected.namespace } },
+          State: { Running: true }, NetworkSettings: { Networks: { none: {} } },
+          HostConfig: { Privileged: false, NetworkMode: 'none', IpcMode: 'private', CapDrop: ['ALL'],
+            CapAdd: ['CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_SETGID', 'CAP_SETUID'], SecurityOpt: ['no-new-privileges:true'],
+            Memory: selected.memoryMb * 1024 * 1024, MemorySwap: selected.memoryMb * 1024 * 1024,
+            NanoCpus: nanoCpus, PidsLimit: 256, RestartPolicy: { Name: 'no' } },
+          Mounts: [{ Type: 'volume', Name: `${name}-data`, Destination: '/opt/data', RW: true },
+            { Type: 'bind', Source: selected.bridgePath, Destination: '/opt/collective-bridge.py', RW: false }],
+        }]);
+      }
+    }
+    for (let hundredths = 25; hundredths <= 800; hundredths++) {
+      // Integer arithmetic models Docker's parsed value independently of the JS fraction.
+      nanoCpus = hundredths * 10_000_000;
+      const driver = new InspectedDriver({ ...selected, cpus: hundredths / 100 });
+      await expect(driver.running('alice'), `${hundredths / 100} CPUs`).resolves.toBe(true);
+    }
+    nanoCpus = 4_100_000_001;
+    await expect(new InspectedDriver({ ...selected, cpus: 4.1 }).running('alice')).rejects.toThrow('configuration changed');
+  });
+
   it.each(['none', 'proxy'] as const)('rejects additional network attachments even when the primary %s network is unchanged', async network => {
     const selected = BrokerConfig.parse({ ...config, network });
     const name = `${selected.namespace}-${runtimeKey('alice')}`;

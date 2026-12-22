@@ -19,7 +19,7 @@ await build({
   absWorkingDir: root,
   stdin: { contents: `
 import React from 'react'; import { createRoot } from 'react-dom/client'; import { Tooltip } from 'radix-ui';
-import { ShellProvider } from '@/components/chat/shell-context'; import { Chat } from '@/components/chat/chat';
+import { ShellProvider } from '@/components/chat/shell-context'; import { PetProvider } from '@/components/pets/pet-context'; import { Chat } from '@/components/chat/chat';
 const members=[{kind:'bot',id:'researcher',name:'Researcher',icon:'🔎',description:'Synthetic researcher'}, {kind:'bot',id:'writer',name:'Writer',icon:'✍️',description:'Synthetic writer'}];
 const target={kind:'app',id:'synthetic-group',name:'Synthetic launch team',icon:null,description:null,members};
 const initialRows=window.__fixtureRows ?? ${JSON.stringify(seedRows)};
@@ -29,12 +29,14 @@ const convs=[{id:'synthetic-group',title:target.name,botId:null,appId:null,sourc
 const params=new URLSearchParams(location.search);
 if(params.has('group')) target.kind='group';
 if(params.has('unanswered')) initialRows.length=1;
+if(params.has('starters')){target.kind='bot';target.id='researcher';target.members=undefined;target.starters=['Summarize the launch'];}
+if(params.has('tall'))initialRows[1].message.parts=[{type:'text',text:Array.from({length:60},(_,i)=>'Launch paragraph '+i).join('\\n\\n')}];
 if(params.has('empty')) initialRows.length=0;
 if(params.has('hermes')) target.hermes=true;
 if(params.has('approval')) initialRows[1].message.parts=[{type:'tool-synthetic_write',toolCallId:'fixture-tool',state:'approval-requested',input:{value:'synthetic'},approval:{id:'fixture-approval'}}];
 if(params.has('branches'))initialRows.push({id:'alternate-answer',parentId:'source-question',createdAt:3,feedback:null,message:{id:'alternate-answer',role:'assistant',parts:[{type:'data-speaker',data:{botId:'writer',name:'Writer'}},{type:'text',text:'Alternate draft version.'}]}});
 if(params.has('attachment'))initialRows[0].message.parts=[{type:'file',mediaType:'application/pdf',filename:'synthetic.pdf',url:'/api/files/fixture'}];
-createRoot(document.getElementById('root')).render(<Tooltip.Provider><ShellProvider user={user} branding={branding} bots={members} apps={[]} conversations={convs} folders={[]} inboxUnread={0}><div className="h-dvh bg-bg text-fg"><Chat conversationId="synthetic-group" isNew={params.has('empty')} target={target} initialRows={initialRows} initialLeafId={initialRows.at(-1)?.id ?? null} unavailable={params.has('readonly')} /></div></ShellProvider></Tooltip.Provider>);
+createRoot(document.getElementById('root')).render(<Tooltip.Provider><ShellProvider user={user} branding={branding} bots={members} apps={[]} conversations={convs} folders={[]} inboxUnread={0}><PetProvider initialPets={{}}><div className="h-dvh bg-bg text-fg"><Chat conversationId="synthetic-group" isNew={params.has('empty')} target={target} initialRows={initialRows} initialLeafId={initialRows.at(-1)?.id ?? null} unavailable={params.has('readonly')} /></div></PetProvider></ShellProvider></Tooltip.Provider>);
 `, resolveDir: root, loader: 'tsx' },
   bundle: true, outfile: path.join(out, 'app.js'), jsx: 'automatic', define: { 'process.env': '{}', 'process.env.NODE_ENV': '"development"' },
   plugins: [{ name:'offline-boundaries', setup(builder) {

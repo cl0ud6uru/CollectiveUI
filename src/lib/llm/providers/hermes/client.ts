@@ -243,8 +243,17 @@ export async function stopRun(t: HermesTarget, runId: string): Promise<void> {
   if (!res.ok && res.status !== 404 && res.status !== 409) throw await failure(res);
 }
 
-export async function getRun(t: HermesTarget, runId: string): Promise<HermesRunStatus> {
-  return json<HermesRunStatus>(await call(t, `/v1/runs/${encodeURIComponent(runId)}`, { timeoutMs: 10_000 }));
+export async function getRun(t: HermesTarget, runId: string, signal?: AbortSignal): Promise<HermesRunStatus> {
+  const res = await call(t, `/v1/runs/${encodeURIComponent(runId)}`, { timeoutMs: 10_000, signal });
+  if (!res.ok) throw await failure(res);
+  try {
+    return (await res.json()) as HermesRunStatus;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    // A connection cut mid-body is an outage that recovery can wait out; malformed JSON is not.
+    if (err instanceof SyntaxError) throw new HermesError("protocol", res.status);
+    throw new HermesError("unreachable");
+  }
 }
 
 /** Discovery is untrusted metadata. Bound the body before parsing and project only display fields. */

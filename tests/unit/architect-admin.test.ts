@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import type { Principal } from "@/lib/auth/groups";
@@ -27,7 +27,8 @@ import { buildToolset } from "@/lib/agent/toolset";
 import { adminTools } from "@/lib/agent/tools/admin";
 import { authorizeArchitectCall, runArchitectCall } from "@/lib/agent/tools/admin-guard";
 import { changeBotStatus } from "@/lib/admin/bot-status";
-import { adminGetBot, adminListConnections } from "@/lib/admin/inventory";
+import { adminGetBot, adminListBots, adminListConnections, adminListUsers } from "@/lib/admin/inventory";
+import { listAdminUsers } from "@/lib/admin/users";
 import { adminRecentErrors } from "@/lib/admin/operations";
 import { setArchitectUserDisabled } from "@/lib/admin/architect-people";
 import { getAccessibleBot, listAccessibleBots } from "@/lib/authz";
@@ -219,6 +220,45 @@ describe("The Architect using real migrated PostgreSQL state", () => {
     for (const action of ["architect.bot.create", "architect.bot.tools.update", "architect.bot.update"])
       expect((await db.select().from(s.auditLog)).some(row => row.action === action && row.actorId === "admin" && row.details && JSON.stringify(row.details).includes(ctx.bot!.id))).toBe(true);
     expect(await adminGetBot(admin, created.bot.id)).toMatchObject({ name: "Reviewed helper", revision: 3 });
+  });
+  it("looks up only the requested bot and applies the search for an admin who owns bots", async () => {
+    await db.insert(s.bots).values([{ id: "owned", name: "Owned", appId: "model", ownerId: admin.user.id }, { id: "owned-2", name: "Second", appId: "model", ownerId: admin.user.id }]);
+    for (const [id, name] of [["target", "Target"], ["owned", "Owned"], ["owned-2", "Second"]])
+      expect(await adminGetBot(admin, id)).toMatchObject({ id, name });
+    await expect(adminGetBot(admin, "missing")).rejects.toMatchObject({ status: 404 });
+    expect(await adminListBots(admin, { query: "no such bot" })).toEqual({ total: 0, shown: 0, bots: [] });
+    expect(await adminListBots(admin, { query: "targ", limit: 1 })).toMatchObject({ total: 1, shown: 1, bots: [{ id: "target" }] });
+    expect((await adminListBots(admin)).total).toBe(4);
+    // Another person's private runtime bot stays hidden.
+    await db.insert(s.aiApps).values({ id: "private", name: "Private", model: "fixture", baseUrl: "https://fixture.invalid/v1", providerConfig: { docker: {} } as never });
+    await db.update(s.bots).set({ appId: "private" }).where(eq(s.bots.id, "target"));
+    await expect(adminGetBot(admin, "target")).rejects.toMatchObject({ status: 404 });
+    expect((await adminListBots(admin)).total).toBe(3);
+  });
+  it("reports the same chat counts as Admin > Users", async () => {
+    await db.insert(s.conversations).values([{ id: "chat-2", userId: "member" }, { id: "chat-3", userId: "member" }]);
+    const counts = Object.fromEntries((await adminListUsers(admin)).users.map(u => [u.id, u.chats]));
+    expect(counts).toEqual({ admin: 1, member: 2 });
+    expect(Object.fromEntries((await listAdminUsers(admin, "")).rows.map(r => [r.user.id, r.chats]))).toEqual(counts);
+  });
+  it("keeps the per-tool permissions of groups that are assigned again unchanged", async () => {
+    // Any available built-in group stands in for Workspace, which needs a configured controller.
+    const approvals = { workspace_bash: "auto", workspace_read: "ask" } as const;
+    const stored = async () => (await db.select().from(s.botTools).where(and(eq(s.botTools.botId, "target"), eq(s.botTools.toolKey, "skills"))))[0]?.config;
+    await db.insert(s.botTools).values({ botId: "target", toolKey: "skills", approval: "auto", config: { approvals } });
+    expect((await adminGetBot(admin, "target")).tools).toEqual([{ group: "skills", approval: "auto", toolApprovals: approvals }]);
+    const assign = (expectedRevision: number, tools: { key: string; approval: string }[]) => execute("admin_assign_bot_tools", { botId: "target", expectedRevision, tools });
+    const saved = await assign(1, [{ key: "skills", approval: "auto" }, { key: "web_search", approval: "auto" }]);
+    expect(saved).toMatchObject({ status: "verified", tools: expect.arrayContaining([{ group: "skills", approval: "auto", toolApprovals: approvals }, { group: "web_search", approval: "auto" }]) });
+    expect(await stored()).toEqual({ approvals });
+    // Asking for the whole group must not leave a tool that still runs by itself.
+    await assign(2, [{ key: "skills", approval: "ask" }]);
+    expect(await stored()).toEqual({ approvals: { workspace_read: "ask" } });
+    await assign(3, [{ key: "skills", approval: "auto" }]);
+    expect(await stored()).toEqual({ approvals: { workspace_read: "ask" } });
+    await assign(4, []);
+    await assign(5, [{ key: "skills", approval: "auto" }]);
+    expect(await stored()).toBeNull();
   });
   it("rejects stale revisions, MCP/admin groups, protected bots and unsupported bot classes", async () => {
     await expect(execute("admin_update_bot", { botId: "target", expectedRevision: 9, name: "stale" })).rejects.toThrow("could not be verified");

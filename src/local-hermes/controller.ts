@@ -24,7 +24,7 @@ export type LocalEvent = { event: string; [key: string]: unknown };
 type LocalRun = { id: string; receipt: string; sessionKey: string; nativeId?: string; status: string; cancel: boolean;
   output?: string; error?: string; events: LocalEvent[]; bytes: number; seq: number;
   inputs: Map<string, { nativeId: string | number; prompt: ManagedPrompt }>; queued?: string; queueClaim?: boolean; waitingQueuedStart?: boolean; submitted?: boolean;
-  approvals: Map<string, { nativeId: string | number; toolId?: string; allowOnce: boolean }>; tools: Map<string, string>; syntheticApproval?: string;
+  approvals: Map<string, { nativeId: string | number; toolId?: string; allowOnce: boolean; request: LocalEvent }>; tools: Map<string, string>; syntheticApproval?: string;
   terminalCandidate?: { epoch: number; status: "completed" | "failed" | "cancelled"; error?: string; usage: RpcObject }; terminalEpoch?: number; settling?: boolean; controlAdmissions?: number;
   usageBefore?: RpcObject; runtime: RpcObject; timer?: NodeJS.Timeout; cancelTimer?: NodeJS.Timeout };
 
@@ -354,8 +354,9 @@ export class LocalController {
         toolId = `approval_${requestId}`; r.syntheticApproval = toolId;
         this.emit(r, { event: "tool.started", tool: "approval", tool_id: toolId, preview: string(p.command) });
       }
-      r.approvals.set(requestId, { nativeId: f.id, toolId, allowOnce: Array.isArray(p.choices) && p.choices.includes('once') }); r.status = "waiting_for_approval";
-      this.emit(r, { event: "approval.request", request_id: requestId, tool_id: toolId, command: string(p.command), description: string(p.description) });
+      const request = { event: "approval.request", request_id: requestId, tool_id: toolId, command: string(p.command), description: string(p.description) };
+      r.approvals.set(requestId, { nativeId: f.id, toolId, allowOnce: Array.isArray(p.choices) && p.choices.includes('once'), request }); r.status = "waiting_for_approval";
+      this.emit(r, request);
       return;
     }
     if (f.method !== "event" || !r) return;
@@ -445,7 +446,12 @@ export class LocalController {
     this.assertRunScope(runId);
     this.assertStorage();
     const r = this.runs.get(runId);
-    if (r) return { run_id: r.id, status: r.status, output: r.output, error: r.error };
+    if (r) {
+      // A subscriber that lost the event stream shows the approval card from here.
+      const [pending] = r.approvals.values();
+      return { run_id: r.id, status: r.status, output: r.output, error: r.error,
+        approval: pending && { ...pending.request, tool: r.tools.get(pending.toolId ?? "") ?? "approval" } };
+    }
     const receipt = Object.values(this.stored.receipts).find(v => v.runId === runId);
     if (!receipt) throw new LocalError(404, "Unknown local run");
     if (receipt.status === "running") throw new LocalError(409, "Controller restarted with uncertain work. Restore exclusive engine ownership and Start before continuing.");

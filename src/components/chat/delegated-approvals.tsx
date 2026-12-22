@@ -1,4 +1,5 @@
 "use client";
+import { ApprovalInput } from "@/components/chat/approval-input";
 import { getToolOrDynamicToolName } from "ai";
 import { Button } from "@/components/ui/button";
 import Link from "next/link";
@@ -40,7 +41,7 @@ export function DelegatedApprovals({ conversationId }: { conversationId: string 
       {getToolOrDynamicToolName(request.part).startsWith("workspace_") ? <WorkspaceApproval name={getToolOrDynamicToolName(request.part)} part={request.part} botName={request.botName} disabled={busy || Date.parse(request.expiresAt) <= now}
         onApprove={() => void answer(request, true)} onDeny={() => void answer(request, false)} /> : <div className="my-3 space-y-3 rounded-xl border border-border p-4">
         <p>{request.botName} wants to use {getToolOrDynamicToolName(request.part).replace(/_/g, " ")}</p>
-        <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all text-xs">{JSON.stringify(request.part.input, null, 2)}</pre>
+        <ApprovalInput value={request.part.input} />
         <Button size="sm" disabled={busy || Date.parse(request.expiresAt) <= now} onClick={() => void answer(request, true)}>Allow once</Button>
         <Button size="sm" variant="outline" disabled={busy || Date.parse(request.expiresAt) <= now} onClick={() => void answer(request, false)}>Deny</Button>
       </div>}

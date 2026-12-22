@@ -12,7 +12,7 @@ import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { db, type DbOrTx, type Tx } from "@/db";
 import { agentRuns, delegatedTasks, hermesRunContexts } from "@/db/schema";
 import { HttpError } from "@/lib/authz";
-import { assertNativeContinuationBudget } from "./native-budget";
+import { assertNativeContinuationBudget, closeApprovalWindow } from "./native-budget";
 import { appendEventsTx, notifyRun } from "./log";
 import { HOLDING_STATUSES, type AgentRun, type AgentRunStatus, type EventDraft, type FinalStatus, type ResumeState } from "./types";
 
@@ -234,7 +234,7 @@ export async function requeueRunTx(tx: Tx, runId: string, userId: string, chunks
           boundarySeq: lastSeq,
           // This transition is called only after committed human approval decisions.
           resumeState: cur.resumeState && (cur.resumeState as ResumeState).native
-            ? { ...cur.resumeState, native: { ...(cur.resumeState as ResumeState).native!, background: false } }
+            ? { ...cur.resumeState, native: { ...closeApprovalWindow((cur.resumeState as ResumeState).native!), background: false } }
             : cur.resumeState,
           cancelRequestedAt: null,
           error: null,

@@ -464,3 +464,134 @@ for (const finished of [false, true]) {
     }
   });
 }
+
+const editQuestion = async (page: Page, text: string) => {
+  await page.getByText('What should the team prepare for launch?', { exact: true }).hover();
+  await page.getByRole('button', { name: 'Edit message', exact: true }).first().click();
+  await page.locator('textarea').first().fill(text);
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+};
+
+test('a rejected edit restores the original question and its replies and keeps the edited text', async ({ page }) => {
+  await open(page); await configure(page, { send: 'reject' });
+  await editQuestion(page, 'What should the team skip?');
+  await expect.poll(async () => (await state(page)).requests.length).toBe(1);
+  await expect(page.getByText('What should the team prepare for launch?', { exact: true })).toHaveCount(0);
+  await page.request.get('/fixture/release');
+  await expect(page.getByText('What should the team prepare for launch?', { exact: true })).toHaveCount(1);
+  await expect(page.getByText('Revised findings: measure the pilot before expanding.', { exact: true })).toHaveCount(1);
+  await expect(input(page)).toHaveValue('What should the team skip?');
+  await configure(page, { send: 'accept' });
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+  expect((await state(page)).requests[1].parentId).toBe('source-answer');
+});
+
+test('an edit whose response was lost after saving is not duplicated by its originals', async ({ page }) => {
+  await open(page); await configure(page, { send: 'accept' });
+  await page.route('**/api/chat', async route => { await route.fetch(); await route.abort('connectionreset'); });
+  await editQuestion(page, 'What should the team skip?');
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toHaveCount(1);
+  await expect(page.getByText('What should the team skip?', { exact: true })).toHaveCount(1);
+  await expect(page.getByText('What should the team prepare for launch?', { exact: true })).toHaveCount(0);
+  await expect(input(page)).toHaveValue('');
+  expect((await state(page)).requests).toHaveLength(1);
+});
+
+for (const rejected of [false, true]) {
+  test(`a ${rejected ? 'rejected' : 'sent'} starter leaves the typed draft alone`, async ({ page }) => {
+    await open(page, '?empty&starters'); await configure(page, { send: rejected ? 'reject' : 'accept' });
+    if (rejected) await upload(page);
+    await input(page).fill('My unsent draft');
+    const starter = page.getByRole('button', { name: 'Summarize the launch', exact: true });
+    await starter.click();
+    await expect.poll(async () => (await state(page)).requests.length).toBe(1);
+    expect((await state(page)).requests[0].message.parts.at(-1)).toEqual({ type: 'text', text: 'Summarize the launch' });
+    if (rejected) {
+      await page.request.get('/fixture/release');
+      await expect(starter).toBeEnabled();
+      await expect(page.getByRole('button', { name: 'Remove sample.txt', exact: true })).toBeVisible();
+    } else await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+    await expect(input(page)).toHaveValue('My unsent draft');
+  });
+}
+
+test('pasting prefers clipboard text over its rendered picture but still attaches copied files', async ({ page }) => {
+  await open(page);
+  const paste = (text: string) => input(page).evaluate((el, text) => {
+    const clipboardData = new DataTransfer();
+    if (text) clipboardData.setData('text/plain', text);
+    clipboardData.items.add(new File(['synthetic'], 'image.png', { type: 'image/png' }));
+    return el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }));
+  }, text);
+  const attached = page.getByRole('button', { name: 'Remove image.png', exact: true });
+  expect(await paste('Region\tSales\nNorth\t12')).toBe(true); // Not prevented: the browser inserts the text.
+  await expect(attached).toHaveCount(0);
+  expect(await paste('')).toBe(false);
+  await expect(attached).toHaveCount(1);
+  expect(await paste('/Users/demo/image.png')).toBe(false); // File managers add the copied file's name or path.
+  await expect(attached).toHaveCount(2);
+});
+
+test('dragged text drops into the message box without the file highlight', async ({ page }) => {
+  await open(page);
+  const source = page.getByText('What should the team prepare for launch?', { exact: true });
+  await source.selectText();
+  const from = (await source.boundingBox())!, to = (await input(page).boundingBox())!;
+  await page.mouse.move(from.x + 20, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 40, from.y + from.height / 2 + 5, { steps: 3 });
+  await page.mouse.move(to.x + 30, to.y + to.height / 2, { steps: 5 });
+  await expect(page.locator('.ring-2.ring-accent')).toHaveCount(0);
+  await page.mouse.up();
+  await expect(input(page)).toHaveValue('What should the team prepare for launch?');
+});
+
+test('the transcript follows late growth at the bottom but not after scrolling up', async ({ page }) => {
+  await open(page, '?tall');
+  const scroller = page.locator('div.overflow-y-auto').filter({ hasText: 'Launch paragraph 59' });
+  const gap = () => scroller.evaluate(el => Math.round(el.scrollHeight - el.scrollTop - el.clientHeight));
+  const grow = (px: number) => scroller.evaluate((el, px) => { (el.firstElementChild!.lastElementChild as HTMLElement).style.paddingBottom = px + 'px'; }, px);
+  const jump = page.getByRole('button', { name: 'Scroll to bottom', exact: true });
+  const settle = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await expect.poll(gap).toBe(0);
+  await grow(54); await settle(); expect(await gap()).toBe(0);
+  await grow(400); await settle(); expect(await gap()).toBe(0);
+  await expect(jump).toHaveCount(0);
+
+  // A small scroll up, still inside the near-bottom range, already stops following.
+  await scroller.hover(); await page.mouse.wheel(0, -40);
+  await expect.poll(gap).toBe(40);
+  await grow(600); await settle(); expect(await gap()).toBe(240);
+  await expect(jump).toBeVisible();
+  await jump.click();
+  await expect.poll(gap).toBe(0);
+  await grow(700); await settle(); expect(await gap()).toBe(0);
+
+  // Sending from just above the end follows the new reply.
+  await scroller.hover(); await page.mouse.wheel(0, -40);
+  await expect.poll(gap).toBe(40);
+  await configure(page, { send: 'accept' });
+  await input(page).fill('Continue'); await input(page).press('Enter');
+  await expect(page.getByText('Synthetic reply accepted.', { exact: true })).toBeVisible();
+  await expect.poll(gap).toBe(0);
+});
+
+test('expanding a section of a settled reply keeps it in place', async ({ page }) => {
+  await open(page, '?tall');
+  const scroller = page.locator('div.overflow-y-auto').filter({ hasText: 'Launch paragraph 59' });
+  await expect.poll(() => scroller.evaluate(el => Math.round(el.scrollHeight - el.scrollTop - el.clientHeight))).toBe(0);
+  // A disclosure at the end of the reply, as used by tool results and search usage.
+  await scroller.evaluate(el => {
+    const details = document.createElement('details');
+    details.innerHTML = '<summary>Synthetic details</summary><div style="height:600px"></div>';
+    el.firstElementChild!.append(details);
+  });
+  const summary = page.getByText('Synthetic details', { exact: true });
+  await expect(summary).toBeInViewport();
+  const before = (await summary.boundingBox())!.y;
+  await summary.click();
+  await page.waitForTimeout(100);
+  expect((await summary.boundingBox())!.y).toBe(before);
+});

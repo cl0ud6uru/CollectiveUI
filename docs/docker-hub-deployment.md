@@ -99,6 +99,8 @@ python3 scripts/deploy-release.py --directory "$PWD" --project collectiveui \
   --namespace "$DOCKERHUB_NAMESPACE" status
 ```
 
+`--timeout` (30-1800 seconds, default 180) is how long each service may take to become ready. Image downloads, the database and uploads backups, the migration and the restore steps have their own limit: `--data-timeout` (600-604800 seconds, default 14400) applies to each of those steps separately. If one runs out of time, the error names the step. Give both options before the action, for example `--data-timeout 43200 apply release-manifest.json`. A timed-out backup leaves web and worker stopped: run `recover`, then `apply` again with a larger limit. A timed-out migration needs the snapshot restore below. A timed-out restore leaves data incomplete and the services stopped: repeat the same `rollback --restore-data` for the unfinished operation with a larger limit; without a larger one it would time out again.
+
 An unfinished journal blocks another update. Ordinary errors, Ctrl-C and SIGTERM attempt to stop both applications and labeled maintenance helpers. A killed process, power loss or Docker outage may leave containers running: isolate ingress, inspect the journal/containers and use the recovery command before more work. No application is automatically downgraded.
 
 If the journal shows `prepared`, `backing-up` or `backed-up` and a previous pair is known, `recover` fences helpers and restarts that pair **only before any migration began**:

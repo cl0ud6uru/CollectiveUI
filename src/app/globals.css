@@ -188,6 +188,8 @@ body {
 }
 .markdown th,
 .markdown td {
+  /* "anywhere" would let cells shrink to one letter instead of scrolling the table. */
+  overflow-wrap: break-word;
   border-bottom: 1px solid var(--border);
   padding: 0.5em 0.75em;
   text-align: left;

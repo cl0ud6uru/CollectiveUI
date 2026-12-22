@@ -211,4 +211,84 @@ describe('Hermes Runs stream recovery', () => {
     expect(await resumed.text).toBe('Done');
   });
 
+  describe('while the server is briefly unavailable', () => {
+    /** The run keeps going on the server; its reads fail as `outage` says, for the given number of requests. */
+    function outageFixture(outage: () => Response, failing: number) {
+      const at: number[] = []; let reads = 0; let opened = false;
+      const f = fixture([]);
+      const fetcher = (async (url: string, init: RequestInit = {}) => {
+        const read = !init.method && /\/runs\/run_synthetic(\/events)?$/.test(url);
+        if (!read) return f.fetcher(url, init);
+        if (url.endsWith('/events') && !opened) { opened = true; return events([frame({ event: 'message.delta', delta: 'Status' }, 0)], true); }
+        at.push(Date.now());
+        if (++reads <= failing) return outage();
+        return url.endsWith('/events') ? events([], true) : f.fetcher(url, init);
+      }) as typeof fetch;
+      return { fetcher, at, posts: () => f.calls.filter(c => c.method === 'POST').map(c => c.path) };
+    }
+    const status = (code: number) => () => new Response('Bad gateway', { status: code });
+    const lost = () => { throw new TypeError('Synthetic connection failure'); };
+    afterEach(() => { vi.useRealTimers(); });
+
+    it.each([['502', status(502)], ['503', status(503)], ['429', status(429)], ['connection error', lost]] as const)(
+      'waits out repeated failures (%s) and delivers the finished answer without a new run', async (_name, outage) => {
+        vi.useFakeTimers();
+        const f = outageFixture(outage, 6);
+        const result = run(f.fetcher);
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect((await result).text).toBe('Status result');
+        expect(f.at).toHaveLength(7);
+        const gaps = f.at.slice(1).map((t, i) => t - f.at[i]);
+        expect(Math.min(...gaps.filter((_, i) => i !== 1))).toBeGreaterThanOrEqual(500);
+        expect(f.posts()).toEqual(['/p/fixture/v1/runs']);
+      });
+
+    it('waits out a status reply that is cut off mid-body', async () => {
+      vi.useFakeTimers();
+      const cut = () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"status":')); c.error(new TypeError('terminated')); } }), { headers: { 'Content-Type': 'application/json' } });
+      const f = outageFixture(cut, 6);
+      const result = run(f.fetcher);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await result).text).toBe('Status result');
+      expect(f.posts()).toEqual(['/p/fixture/v1/runs']);
+    });
+
+    it('gives up after a bounded outage', async () => {
+      vi.useFakeTimers();
+      const f = outageFixture(status(502), Infinity);
+      const result = run(f.fetcher).then(r => r.parts.find(p => p.type === 'error'), error => error);
+      await vi.advanceTimersByTimeAsync(130_000);
+      expect(await result).toBeTruthy();
+      expect(f.at.length).toBeLessThan(25);
+      expect(f.at.at(-1)! - f.at[0]).toBeLessThanOrEqual(125_000);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([401, 403])('fails at once when the key is refused (%i)', async code => {
+      const f = outageFixture(status(code), Infinity);
+      const { stream } = await model(f.fetcher).doStream({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }] });
+      const parts: { type: string }[] = [];
+      await stream.pipeTo(new WritableStream({ write(part) { parts.push(part); } }));
+      expect(parts.find(p => p.type === 'error')).toMatchObject({ error: { code: 'unauthorized' } });
+      expect(f.at).toHaveLength(1);
+    });
+
+    it('stops waiting when the turn is stopped', async () => {
+      vi.useFakeTimers();
+      const f = outageFixture(status(502), Infinity);
+      const abort = new AbortController();
+      const { stream } = await model(f.fetcher).doStream({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }], abortSignal: abort.signal });
+      const parts: { type: string }[] = [];
+      const reading = stream.pipeTo(new WritableStream({ write(part) { parts.push(part); } }));
+      await vi.advanceTimersByTimeAsync(10_000);
+      const reads = f.at.length;
+      expect(reads).toBeGreaterThan(3);
+      abort.abort(); await reading;
+      expect(parts.at(-1)).toMatchObject({ type: 'finish', finishReason: { raw: 'stopped' } });
+      expect(parts.some(p => p.type === 'error')).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(f.at).toHaveLength(reads);
+      expect(f.posts()).toEqual(['/p/fixture/v1/runs', '/p/fixture/v1/runs/run_synthetic/stop']);
+    });
+  });
 });

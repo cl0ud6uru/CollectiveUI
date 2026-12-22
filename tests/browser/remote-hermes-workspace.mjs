@@ -33,7 +33,7 @@ const server = createServer(async (req,res) => {
  received.push(input);
  if (input.operation === 'open') { res.end(JSON.stringify({id:'research-session',title:'Research chat',profile:'research',running:false,uncertain:false,connection:'connected',messages:[],partial:'',tools:[],prompts:[],model:'Fixture',provider:'Fixture',usage:{},queued:'',queuePending:false})); return; }
  if (input.operation === 'submit') { running=true;prompts=[{id:'approval',method:'approval',title:'Allow fixture command?',command:'synthetic command',choices:[],questions:[]}]; }
- if (input.operation === 'answer') { if (input.requestId === 'approval') prompts=[{id:'clarify',method:'clarify',title:'clarify',command:'',choices:[],questions:[{id:'q1',question:'Choose a fixture answer',choices:['One','Two']}]}]; else if (input.requestId==='clarify') prompts=[{id:'secret',method:'secret',title:'Fixture protected value',command:'',choices:[],questions:[]}]; else prompts=[]; }
+ if (input.operation === 'answer') { if (input.requestId === 'approval') prompts=[{id:'clarify',method:'clarify',title:'clarify',command:'',choices:[],questions:[{id:'q1',question:'Choose a fixture answer',choices:['One','Two']}]}]; else if (input.requestId==='clarify') prompts=[{id:'single',method:'clarify',title:'Choose one fixture path',command:'',choices:['a','b'],questions:[]}]; else if (input.requestId==='single') prompts=[{id:'secret',method:'secret',title:'Fixture protected value',command:'',choices:[],questions:[]}]; else prompts=[]; }
  if (input.operation === 'queue') queued=input.text;
  if (input.operation === 'stop') running=false;
  res.end(JSON.stringify({accepted:true,answered:true}));
@@ -54,6 +54,11 @@ try {
  await page.getByRole('button',{name:'Allow once'}).click();
  await page.getByLabel('Choose a fixture answer').fill('One');
  await page.getByRole('button',{name:'Answer Hermes'}).click();
+ // A single question shows its choices, and Skip sends the empty answer its prompt accepts.
+ await expect(page.getByText('Choose one fixture path')).toBeVisible();
+ const single = page.getByRole('combobox',{name:'Answer Hermes'});
+ expect(await single.evaluate(input => [...input.list.options].map(option => option.value))).toEqual(['a','b']);
+ await page.getByRole('button',{name:'Skip'}).click();
  const secret=page.getByLabel('Protected value for Hermes');await secret.fill('synthetic-secret');await page.getByRole('button',{name:'Answer Hermes'}).click();
  await expect(page.getByText('Fixture protected value')).toHaveCount(0);
  await page.getByRole('textbox',{name:'Message Hermes'}).fill('Correction'); await page.getByRole('button',{name:'Steer current turn'}).click();
@@ -61,8 +66,9 @@ try {
  await expect(page.getByText('Queued: Next message')).toBeVisible();
  allowed=false; await expect(page.getByRole('textbox',{name:'Message Hermes'})).toBeDisabled();
  await page.getByRole('button',{name:'Stop',exact:true}).click();
- expect(uploadCount).toBe(1);expect(received.map(r=>r.operation)).toEqual(['submit','answer','answer','answer','steer','queue','stop']);
+ expect(uploadCount).toBe(1);expect(received.map(r=>r.operation)).toEqual(['submit','answer','answer','answer','answer','steer','queue','stop']);
  expect(received.find(r=>r.requestId==='clarify').answer).toEqual({answers:{q1:'One'}});
+ expect(received.find(r=>r.requestId==='single').answer).toEqual({answer:''});
  expect(await page.locator('body').textContent()).not.toContain('synthetic-secret');
  // Hold an already resolved snapshot response across a profile switch, simulating late parsing.
  allowed=true; running=false; queued='';

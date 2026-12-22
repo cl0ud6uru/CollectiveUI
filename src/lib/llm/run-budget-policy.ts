@@ -63,6 +63,33 @@ export function nativeBudgetCost(input: number, output: number, route: NativeBud
   return Number(micros);
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * The Responses adapter labels every reply part with its item id, and the SDK replays the label. It is a reference only
+ * when the provider keeps the state: with store false the adapter sends plain text, client tool calls and their results
+ * in full and drops the id. Returns the metadata objects of exactly those parts; reasoning, provider-executed calls
+ * and stored, chained or conversation-bound requests stay opaque.
+ */
+function inlineItemMetadata(params: unknown): Set<unknown> {
+  const inline = new Set<unknown>();
+  if (!isRecord(params) || !isRecord(params.providerOptions) || !Array.isArray(params.prompt)) return inline;
+  const options = [params.providerOptions.openai, params.providerOptions.azure].filter((item) => item !== undefined);
+  if (!options.length || !options.every((item) => isRecord(item) && item.store === false && item.conversation == null && item.previousResponseId == null)) return inline;
+  for (const message of params.prompt) {
+    if (!isRecord(message) || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (!isRecord(part) || !isRecord(part.providerOptions)) continue;
+      if ((message.role === "assistant" && (part.type === "text" || (part.type === "tool-call" && !part.providerExecuted))) ||
+          (message.role === "tool" && part.type === "tool-result")) {
+        inline.add(part.providerOptions.openai);
+        inline.add(part.providerOptions.azure);
+      }
+    }
+  }
+  return inline;
+}
+
 /**
  * A conservative local admission envelope, not a tokenizer or invoice guarantee. All known input-bearing fields
  * are included. Modal/opaque input and provider-executed tools have no supported bound and fail before dispatch.
@@ -70,6 +97,7 @@ export function nativeBudgetCost(input: number, output: number, route: NativeBud
  */
 export function nativeTextInputBound(value: unknown): number {
   let nodes = 0;
+  const inlineItems = inlineItemMetadata(value);
   type Position = "params" | "message" | "contentPart" | "toolOutput" | "toolDefinition" | "responseFormat" | "other";
   function check(item: unknown, depth: number, position: Position = "other", literalJson = false): void {
     if (++nodes > 100_000 || depth > 32) throw new NativeRunBudgetError("Native model input exceeds the supported budget envelope.");
@@ -82,7 +110,8 @@ export function nativeTextInputBound(value: unknown): number {
       throw new NativeRunBudgetError("Multimodal input or provider-executed tools have no supported native budget bound. No provider request was sent.");
     }
     for (const [key, child] of Object.entries(object)) {
-      if (!literalJson && /^(?:encryptedContent|reasoningEncryptedContent|signature|itemId|previousResponseId|conversationId|fileId|containerId|providerReference)$/i.test(key)) {
+      if (!literalJson && /^(?:encryptedContent|reasoningEncryptedContent|signature|itemId|previousResponseId|conversationId|fileId|containerId|providerReference)$/i.test(key) &&
+          !(key === "itemId" && typeof child === "string" && inlineItems.has(object))) {
         throw new NativeRunBudgetError("Opaque provider input has no supported native budget bound. No provider request was sent.");
       }
       // Only SDK-declared literal JSON is data rather than executable provider metadata. In particular,

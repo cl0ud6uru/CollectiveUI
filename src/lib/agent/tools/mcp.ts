@@ -6,11 +6,11 @@ import { connectMcp, mcpErrorMessage, redactMcpValue, type McpCaller } from "@/l
 import { McpToolError } from "@/lib/mcp/errors";
 import { authorizeMcpInvocation, checkedServiceGrant, type ServiceGrant } from "@/lib/mcp/authorization";
 import { assertArgumentConstraints } from "@/lib/bots/service-policy";
-import { mcpInputValidator } from "@/lib/mcp/input";
+import { mcpInputSchema, mcpInputValidator } from "@/lib/mcp/input";
 import { audit } from "@/lib/audit";
 import { sha256Hex } from "@/lib/crypto";
 import { canonicalJson, toolHash } from "@/lib/mcp/snapshot";
-import { capResult, cleanDescription, mcpResultToModelOutput, stripHidden, type McpCallResult } from "@/lib/mcp/hygiene";
+import { capResult, cleanDescription, mcpResultToModelOutput, type McpCallResult } from "@/lib/mcp/hygiene";
 import type { McpToolDef } from "@/lib/mcp/kinds";
 import { offeredTools } from "@/lib/mcp/servers";
 import { listAllTools } from "@/lib/mcp/snapshot";
@@ -24,7 +24,8 @@ export { modelToolName } from "@/lib/mcp/tool-names";
 type Opts = { caller: McpCaller; config: BotToolConfig | null; taken: Set<string>;
   apps?: { audience: 'model' | 'app'; compatibility?: boolean };
   authority?: { ctx: AgentCtx; binding: string; grants: ServiceGrant[] } };
-export type McpToolset = { entries: ToolEntry[]; close: () => Promise<void> };
+/** `skipped`: selected tools left out because their input schema can't be checked. */
+export type McpToolset = { entries: ToolEntry[]; skipped?: string[]; close: () => Promise<void> };
 
 /** A tool call after its turn closed the toolset (a stream still running after the turn ended): never reconnects. */
 export class McpToolsetClosedError extends Error {
@@ -39,21 +40,26 @@ function selected(defs: McpToolDef[], config: BotToolConfig | null) {
 }
 
 function buildEntries(server: McpServer, defs: McpToolDef[], getClient: (caller?: McpCaller) => Promise<MCPClient>, opts: Opts,
-  ensureOpen: () => void, releaseClient: (client: MCPClient) => Promise<void>): ToolEntry[] {
+  ensureOpen: () => void, releaseClient: (client: MCPClient) => Promise<void>): { entries: ToolEntry[]; skipped: string[] } {
   const budget = server.resultBudgetKb * 1024;
-  return defs.map((def) => {
-    // Property descriptions reach the model too: clean the whole schema, not only the tool description.
-    const schema = JSON.parse(stripHidden(JSON.stringify(def.inputSchema))) as McpToolDef["inputSchema"];
+  const skipped: string[] = [];
+  const entries = defs.flatMap((def): ToolEntry[] => {
     const authority = opts.authority;
     const service = authority?.ctx.bot?.executionMode === "service";
     const grant = service ? checkedServiceGrant(server, authority.grants, def, authority.ctx.bot!.revision) : null;
-    const inputSchema = { ...schema, properties: schema.properties ?? {}, additionalProperties: false };
-    const validateInput = mcpInputValidator(inputSchema, service);
+    const inputSchema = mcpInputSchema(def, service);
+    let validateInput: ReturnType<typeof mcpInputValidator>;
+    try { validateInput = mcpInputValidator(inputSchema, service); }
+    catch (err) {
+      if (service) throw err;
+      skipped.push(def.name);
+      return [];
+    }
     const validate = (input: unknown) => {
       validateInput(input);
       if (grant) assertArgumentConstraints(input, grant.constraints, authority!.ctx.principal.user);
     };
-    return {
+    return [{
       name: modelToolName(server, def.name, opts.taken),
       key: `mcp:${server.id}`,
       mcp: {
@@ -140,8 +146,9 @@ function buildEntries(server: McpServer, defs: McpToolDef[], getClient: (caller?
           }
         },
       }),
-    };
+    }];
   });
+  return { entries, skipped };
 }
 
 /**
@@ -184,7 +191,7 @@ export function mcpTools(server: McpServer, opts: Opts): McpToolset {
     });
   };
   return {
-    entries: buildEntries(server, defs, getClient, opts, ensureOpen, releaseClient),
+    ...buildEntries(server, defs, getClient, opts, ensureOpen, releaseClient),
     close: async () => {
       closed = true;
       pending = null;
@@ -212,7 +219,7 @@ export async function connectedMcpTools(server: McpServer, opts: Opts): Promise<
       return client;
     };
     return {
-      entries: buildEntries(server, defs, getClient, opts, () => {
+      ...buildEntries(server, defs, getClient, opts, () => {
         if (closed) throw new McpToolsetClosedError(server.name);
       }, async () => {}),
       close: () => {

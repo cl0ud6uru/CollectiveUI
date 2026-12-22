@@ -17,6 +17,10 @@ import time
 import zlib
 
 
+# Backup, image download, migration and restore grow with the installation; the readiness and command limits do not.
+DEFAULT_DATA_TIMEOUT = 4 * 60 * 60
+
+
 class DeploymentError(Exception):
     pass
 
@@ -94,11 +98,12 @@ def verify_archive(path):
 
 
 class Operator:
-    def __init__(self, directory, project, namespace, timeout=180):
+    def __init__(self, directory, project, namespace, timeout=180, data_timeout=DEFAULT_DATA_TIMEOUT):
         self.directory = Path(directory).resolve()
         self.project = project
         self.namespace = namespace
         self.timeout = timeout
+        self.data_timeout = data_timeout
         self.state = self.directory / ".collectiveui-deploy"
         self.journal_path = self.state / "pending.json"
         self.current_path = self.state / "current.json"
@@ -108,7 +113,10 @@ class Operator:
         self.identity = None
         self.operation = None
 
-    def command(self, arguments, *, manifest=None, output=None, input_file=None, timeout=600):
+    def data_step(self, name):
+        return {"step": name, "timeout": self.data_timeout}
+
+    def command(self, arguments, *, manifest=None, output=None, input_file=None, timeout=600, step=None):
         # Compose interpolation must come exclusively from the recorded .env, not shell exports.
         infrastructure = {"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY",
                           "DOCKER_CERT_PATH", "DOCKER_CONFIG", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
@@ -120,8 +128,11 @@ class Operator:
             result = subprocess.run(arguments, cwd=self.directory, env=environment,
                                     stdin=input_file, stdout=output or subprocess.PIPE,
                                     stderr=subprocess.PIPE, timeout=timeout, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            raise DeploymentError("Docker command unavailable or timed out; inspect the host locally") from None
+        except subprocess.TimeoutExpired:
+            advice = "retry with a larger --data-timeout" if step else "inspect the host locally"
+            raise DeploymentError(f"{step or 'Docker command'} timed out after {timeout} seconds; {advice}") from None
+        except OSError:
+            raise DeploymentError("Docker command unavailable; inspect the host locally") from None
         if result.returncode:
             # One-off migration containers are removed. Retain bounded diagnostics privately for operators.
             # They may contain secrets; never include them in public output or image build contexts.
@@ -217,7 +228,7 @@ class Operator:
         images = {}
         for name, reference in manifest["images"].items():
             if pull:
-                self.command(["docker", "pull", "--platform", "linux/amd64", reference])
+                self.command(["docker", "pull", "--platform", "linux/amd64", reference], **self.data_step(f"Image download ({name})"))
             item = json.loads(self.command(["docker", "image", "inspect", reference]))[0]
             labels = item["Config"].get("Labels") or {}
             if item["Architecture"] != "amd64" or item["Os"] != "linux" or labels.get("org.opencontainers.image.revision") != manifest["revision"] or labels.get("io.collectiveui.migrations-sha256") != manifest["migrations_sha256"]:
@@ -375,16 +386,16 @@ class Operator:
         destination.mkdir(mode=0o700)
         dump = destination / "database.dump"
         with dump.open("wb") as output:
-            self.compose(manifest, "exec", "-T", "db", "pg_dump", "-U", "portal", "-d", "portal", "--format=custom", "--no-owner", "--no-acl", output=output)
+            self.compose(manifest, "exec", "-T", "db", "pg_dump", "-U", "portal", "-d", "portal", "--format=custom", "--no-owner", "--no-acl", output=output, **self.data_step("Database backup"))
             output.flush()
             os.fsync(output.fileno())
         if dump.stat().st_size == 0:
             raise DeploymentError("Database backup is empty")
         with dump.open("rb") as source:
-            self.compose(manifest, "exec", "-T", "db", "pg_restore", "--list", input_file=source)
+            self.compose(manifest, "exec", "-T", "db", "pg_restore", "--list", input_file=source, **self.data_step("Database backup check"))
         uploads = destination / "uploads.tar.gz"
         with uploads.open("wb") as output:
-            self.helper(manifest, "backup", output=output)
+            self.helper(manifest, "backup", output=output, **self.data_step("Uploads backup"))
             output.flush()
             os.fsync(output.fileno())
         verify_archive(uploads)
@@ -426,7 +437,7 @@ class Operator:
             journal["checksums"] = self.backup(manifest, destination)
             self.set_phase(journal, "backed-up")
             self.set_phase(journal, "migration-started")
-            self.helper(manifest, "migrate")
+            self.helper(manifest, "migrate", **self.data_step("Database migration"))
             self.set_phase(journal, "starting")
             self.start(manifest, images)
             self.set_phase(journal, "ready")
@@ -514,13 +525,13 @@ class Operator:
             # An interrupted restore may have dropped portal without recreating it.
             self.verify_database(previous, database_name="postgres")
             # --clean alone leaves new objects absent from the old dump. Recreate the fixed core DB instead.
-            self.compose(previous, "exec", "-T", "db", "dropdb", "--force", "--if-exists", "-U", "portal", "portal")
+            self.compose(previous, "exec", "-T", "db", "dropdb", "--force", "--if-exists", "-U", "portal", "portal", **self.data_step("Database removal before restore"))
             self.compose(previous, "exec", "-T", "db", "createdb", "-U", "portal", "--owner=portal", "portal")
             with (destination / "database.dump").open("rb") as source:
-                self.compose(previous, "exec", "-T", "db", "pg_restore", "--single-transaction", "--exit-on-error", "--no-owner", "--no-acl", "-U", "portal", "-d", "portal", input_file=source)
+                self.compose(previous, "exec", "-T", "db", "pg_restore", "--single-transaction", "--exit-on-error", "--no-owner", "--no-acl", "-U", "portal", "-d", "portal", input_file=source, **self.data_step("Database restore"))
             # Fixed code, no user arguments. Only the named uploads volume is mounted.
             with (destination / "uploads.tar.gz").open("rb") as source:
-                self.helper(previous, "backup", "sh", "-c", "find /data/uploads -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -C /data/uploads -xzf -", input_file=source)
+                self.helper(previous, "backup", "sh", "-c", "find /data/uploads -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -C /data/uploads -xzf -", input_file=source, **self.data_step("Uploads restore"))
             self.start(previous, images)
             atomic_json(self.current_path, previous)
             self.set_phase(journal, "restored")
@@ -537,7 +548,9 @@ def main():
     parser.add_argument("--directory", required=True, help="Installation directory containing stock docker-compose.release.yml, .env and certs")
     parser.add_argument("--project", required=True, help="EXISTING Compose project name; determines persistent volume names")
     parser.add_argument("--namespace", required=True, help="Confirmed Docker Hub namespace (never inferred from GitHub)")
-    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--timeout", type=int, default=180, help="Seconds to wait for each service to become ready (30-1800)")
+    parser.add_argument("--data-timeout", type=int, default=DEFAULT_DATA_TIMEOUT,
+                        help="Seconds allowed for each image download, backup, migration and restore step (600-604800, default 14400)")
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("apply", "adopt"):
         commands.add_parser(action).add_argument("manifest", type=Path)
@@ -549,8 +562,10 @@ def main():
     arguments = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", arguments.project) or not re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", arguments.namespace) or not 30 <= arguments.timeout <= 1800:
         parser.error("Invalid project, namespace or readiness timeout (30–1800 seconds)")
+    if not 600 <= arguments.data_timeout <= 604800:
+        parser.error("Invalid data timeout (600–604800 seconds)")
     os.umask(0o077)
-    operator = Operator(arguments.directory, arguments.project, arguments.namespace, arguments.timeout)
+    operator = Operator(arguments.directory, arguments.project, arguments.namespace, arguments.timeout, arguments.data_timeout)
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt("Operator interrupted the deployment")
     signal.signal(signal.SIGTERM, interrupted)

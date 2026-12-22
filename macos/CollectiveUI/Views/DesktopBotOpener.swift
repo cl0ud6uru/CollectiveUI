@@ -6,6 +6,7 @@ struct DesktopBotOpener: View {
     @Environment(AppModel.self) private var app
     let botId: String
     let kind: String
+    let nonce: String
     @State private var conversationId: String?
     @State private var errorText: String?
 
@@ -30,6 +31,7 @@ struct DesktopBotOpener: View {
             let id = try await api.openBotChat(botId: botId, kind: BotChatKind(rawValue: kind) ?? .home)
             guard app.api === api, !Task.isCancelled else { return }
             conversationId = id
+            app.botConversationOpened(id, for: .bot(botId: botId, kind: kind, nonce: nonce))
         } catch {
             guard app.api === api, !Task.isCancelled else { return }
             if !error.isUnauthorized && !error.isCancellation { errorText = error.localizedDescription }

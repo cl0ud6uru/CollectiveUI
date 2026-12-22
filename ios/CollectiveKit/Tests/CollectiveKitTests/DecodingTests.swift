@@ -113,6 +113,21 @@ final class DecodingTests: XCTestCase {
         XCTAssertEqual(assistant.pendingApprovals.count, 1)
     }
 
+    func testWaitingRunIsOnlyTheResumableRunPausedForDelegatedTasks() throws {
+        func snapshot(_ status: String, resume: Bool) throws -> ConversationSnapshot {
+            try decode(ConversationSnapshot.self,
+                #"{"conversationId":"c1","run":{"id":"r1","status":"\#(status)","segment":2},"resume":\#(resume)}"#)
+        }
+        let waiting = try snapshot("waiting_tasks", resume: true).waitingRun
+        XCTAssertEqual(waiting?.id, "r1")
+        XCTAssertEqual(waiting?.segment?.intValue, 2)
+        XCTAssertNil(try snapshot("waiting_tasks", resume: false).waitingRun)
+        for status in ["queued", "running", ""] {
+            XCTAssertNil(try snapshot(status, resume: true).waitingRun, status)
+        }
+        XCTAssertNil(try decode(ConversationSnapshot.self, #"{"conversationId":"c1","run":null,"resume":true}"#).waitingRun)
+    }
+
     func testThreadFallsBackToNewestRowWithoutLeaf() {
         let rows = [
             MessageRow(id: "a", parentId: nil, createdAt: 1, message: UIMessage(id: "a", role: .user)),

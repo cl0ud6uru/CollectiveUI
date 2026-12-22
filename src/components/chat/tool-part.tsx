@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import { BotAvatar } from "@/components/bots/bot-avatar";
 import { useOptionalPets, usePetEnvironment } from "@/components/pets/pet-context";
+import { ApprovalInput } from "@/components/chat/approval-input";
 import { Button } from "@/components/ui/button";
 import { isGrantable, isHermesTool, isMcpToolName } from "@/lib/agent/tool-names";
 import { memoryToolDoneLabel } from "@/lib/agent/tools/memory-result";
@@ -314,10 +315,10 @@ export function ToolPartView({
         </dl>
         <div className="max-h-72 overflow-y-auto whitespace-pre-wrap border-t border-border px-4 py-3 text-sm">{mail.body}</div>
         <div className="flex flex-wrap gap-2 border-t border-border px-4 py-3">
-          <Button size="sm" onClick={() => onApprove(part.approval.id)}>
+          <Button size="sm" disabled={readOnly} onClick={() => onApprove(part.approval.id)}>
             <Mail className="h-4 w-4" /> Send email
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => onDeny(part.approval.id)}>
+          <Button size="sm" variant="ghost" disabled={readOnly} onClick={() => onDeny(part.approval.id)}>
             <X className="h-4 w-4" /> Discard
           </Button>
           <span className="ml-auto self-center text-xs text-subtle">Ask the bot to change anything before sending.</span>
@@ -335,20 +336,20 @@ export function ToolPartView({
         </div>
         {part.approval.requestReason && <p className="mt-1 text-sm text-muted">{part.approval.requestReason}</p>}
         <div className="mt-3">
-          <Json value={part.input} />
+          <ApprovalInput value={part.input} />
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
-          <Button size="sm" onClick={() => onApprove(part.approval.id)}>
+          <Button size="sm" disabled={readOnly} onClick={() => onApprove(part.approval.id)}>
             <Check className="h-4 w-4" /> Allow once
+          </Button>
+          <Button size="sm" variant="ghost" disabled={readOnly} onClick={() => onDeny(part.approval.id)}>
+            <X className="h-4 w-4" /> Deny
           </Button>
           {onAlwaysAllow && isGrantable(name) && part.approval.requestReason !== ENFORCED_APPROVAL_REASON && (
             <Button size="sm" variant="outline" onClick={() => onAlwaysAllow(part.approval.id, name)}>
               Always allow
             </Button>
           )}
-          <Button size="sm" variant="ghost" onClick={() => onDeny(part.approval.id)}>
-            <X className="h-4 w-4" /> Deny
-          </Button>
         </div>
       </div>
     );

@@ -55,7 +55,7 @@ export function parseCron(cron: string | null | undefined) {
   const [min, hour, dom, mon, dow] = cron.trim().split(/\s+/);
   const time = /^\d+$/.test(min) && /^\d+$/.test(hour) ? `${hour.padStart(2, "0")}:${min.padStart(2, "0")}` : d.time;
   if (mon !== "*") return { ...d, frequency: "custom" as Frequency };
-  if (/^\*\/\d+$/.test(min) && hour === "*") return { ...d, frequency: "minutes" as Frequency, minutes: Number(min.slice(2)) };
+  if (/^\*\/\d+$/.test(min) && hour === "*" && dom === "*" && dow === "*") return { ...d, frequency: "minutes" as Frequency, minutes: Number(min.slice(2)) };
   if (min === "0" && hour === "*" && dom === "*" && dow === "*") return { ...d, frequency: "hourly" as Frequency };
   if (time === d.time && !(/^\d+$/.test(min) && /^\d+$/.test(hour))) return { ...d, frequency: "custom" as Frequency };
   if (dom === "*" && dow === "*") return { ...d, frequency: "daily" as Frequency, time };

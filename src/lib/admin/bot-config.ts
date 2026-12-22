@@ -159,7 +159,7 @@ export async function assignArchitectBotTools(ctx: AgentCtx, _actor: Principal, 
       { revision: saved.bot.revision, groups: saved.tools.map(t => t.key).sort() }, tx);
     checkAbort(signal);
     return { status: "verified" as const, bot: { id: row.id, name: row.name, revision: saved.bot.revision },
-      tools: saved.tools.map(t => ({ group: t.key, approval: t.approval })) };
+      tools: saved.tools.map(t => ({ group: t.key, approval: t.approval, ...(t.config?.approvals ? { toolApprovals: t.config.approvals } : {}) })) };
   });
 }
 

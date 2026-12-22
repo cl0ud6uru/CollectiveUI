@@ -292,6 +292,42 @@ final class SessionAndDraftTests: XCTestCase {
         XCTAssertEqual(app().conversationStates.state(for: "deleted").text, "")
     }
 
+    func testArchivingOrDeletingTheOpenChatClosesEveryRouteToIt() async {
+        FixtureProtocol.handler = { _ in .init() }
+        let conversation = ConversationSummary(id: "open", title: "Open chat")
+        let other = ConversationSummary(id: "other", title: "Other chat")
+        let routes: [ChatRoute] = [
+            .conversation("open"),
+            .newChat(conversationId: "open", target: TargetOption(kind: "app", id: "model", name: "Model")),
+            .bot(botId: "bot", kind: "side", nonce: "one"),
+        ]
+        for route in routes {
+            for deletes in [true, false] {
+                let model = AppModel(credentials: MemoryCredentials(["baseURL": server.absoluteString, "token": "fixture"]),
+                    defaults: defaults, draftRoot: root, session: FixtureProtocol.session(), launchDemo: false)
+                model.selection = route
+                if case .bot = route { model.botConversationOpened("open", for: route) }
+
+                if deletes { await model.delete(other) } else { await model.archive(other) }
+                XCTAssertEqual(model.selection, route, "Another chat's removal must not close this one")
+
+                if deletes { await model.delete(conversation) } else { await model.archive(conversation) }
+                XCTAssertNil(model.selection, "\(route), deletes: \(deletes)")
+            }
+        }
+    }
+
+    func testLateBotOpenDoesNotBindItsConversationToAnotherRoute() async {
+        FixtureProtocol.handler = { _ in .init() }
+        let model = AppModel(credentials: MemoryCredentials(["baseURL": server.absoluteString, "token": "fixture"]),
+            defaults: defaults, draftRoot: root, session: FixtureProtocol.session(), launchDemo: false)
+        let current = ChatRoute.bot(botId: "bot", kind: "side", nonce: "two")
+        model.selection = current
+        model.botConversationOpened("late", for: .bot(botId: "bot", kind: "side", nonce: "one"))
+        await model.delete(ConversationSummary(id: "late", title: "Late chat"))
+        XCTAssertEqual(model.selection, current)
+    }
+
     func testLateDeleteCannotRemoveReplacementSessionDraftWithSameConversationID() async {
         let requested = expectation(description: "Delete requested")
         let gate = FixtureDeliveryGate()

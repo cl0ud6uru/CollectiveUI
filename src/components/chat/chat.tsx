@@ -79,6 +79,14 @@ function pathTo(rows: Map<string, TreeRow>, leafId: string | null): TreeRow[] {
 
 const nowMs = () => Date.now();
 
+/** Openers for a plain new chat. They only fill the composer, so the person finishes the sentence before sending. */
+const HOME_SUGGESTIONS = [
+  { label: "Draft an email", text: "Help me draft an email about " },
+  { label: "Summarize text", text: "Summarize this and list the action items:\n" },
+  { label: "Explain a topic", text: "Explain in plain language: " },
+  { label: "Plan a project", text: "Help me plan the steps and timeline for " },
+];
+
 export function Chat({
   conversationId: givenId,
   isNew,
@@ -338,6 +346,7 @@ export function Chat({
 
   // Recover the exact unsaved draft or the server's current state of a rejected approval submission.
   const submittedDraft = useRef<{ messageId: string; text: string; mention: string | null } | null>(null);
+  const editedPath = useRef<{ messageId: string; messages: PortalUIMessage[] } | null>(null);
   const rejectedDraft = useRef<{ messageId: string; text: string; files: UploadedFile[]; reply?: ReplyContext; mention: string | null } | null>(null);
   useEffect(() => {
     if (!error) return;
@@ -353,7 +362,8 @@ export function Chat({
       rejectedDraft.current = { messageId: last.id, text: draft?.text ?? last.parts.map((p) => (p.type === "text" ? p.text : "")).join(""),
         files: last.parts.flatMap(part => part.type === "file" ? [{ id: part.url, url: part.url, filename: part.filename ?? "Attachment", mediaType: part.mediaType }] : []),
         reply: last.metadata?.replyTo, mention: draft?.mention ?? null };
-      setMessages(messages.slice(0, -1));
+      // Nothing replaced the edited message, so its original and the replies after it are still current.
+      setMessages(editedPath.current?.messageId === last.id ? editedPath.current.messages : messages.slice(0, -1));
     } else if (last?.role === "assistant" && body?.approvalState?.messageId === last.id && Array.isArray(body.approvalState.parts)) {
       setMessages([...messages.slice(0, -1), { ...last, parts: body.approvalState.parts }]);
     } else return;
@@ -641,7 +651,7 @@ export function Chat({
       return false;
     }
   }
-  async function send(text: string, files: UploadedFile[], selectedReply = replyTo, ownedMention = composerRef.current?.getReplyMention() ?? null): Promise<boolean> {
+  async function send(text: string, files: UploadedFile[], starter = false, selectedReply = replyTo, ownedMention = composerRef.current?.getReplyMention() ?? null): Promise<boolean> {
     if (searchPendingRef.current) return false;
     if (stopState !== "idle" || retryAdmission || retryController.current || appConfirmationInFlight.current) return false;
     if (!target || unavailable) { toast.error("Pick a model or bot first"); return false; }
@@ -651,8 +661,10 @@ export function Chat({
     if (input.kind === "command") return executeCommand(text, files);
     if (busy && !(await stopReply())) return false;
     begin();
+    followIfAtBottom();
     const messageId = newId();
-    submittedDraft.current = { messageId, text, mention: ownedMention };
+    // A rejected starter is offered again by its own button. Keep it out of the draft typed beside it.
+    submittedDraft.current = { messageId, text: starter ? "" : text, mention: ownedMention };
     sendMessage(
       {
         id: messageId,
@@ -761,19 +773,56 @@ export function Chat({
     const files = original.parts.filter((p) => p.type === "file");
     cancelReply();
     keepCurrentBranch();
+    followIfAtBottom();
+    const messageId = newId();
+    editedPath.current = { messageId, messages };
     setMessages(messages.slice(0, index));
-    sendMessage({ parts: [...files, { type: "text", text }], metadata: { createdAt: nowMs(), ...(original.metadata?.replyTo ? { replyTo: original.metadata.replyTo } : {}) } } as Parameters<typeof sendMessage>[0], {
+    sendMessage({ id: messageId, parts: [...files, { type: "text", text }], metadata: { createdAt: nowMs(), ...(original.metadata?.replyTo ? { replyTo: original.metadata.replyTo } : {}) } } as Parameters<typeof sendMessage>[0], {
       body: targetBody,
     });
   }
 
-  // Auto-scroll like ChatGPT: stick to bottom while streaming unless the user scrolled up.
+  // Auto-scroll like ChatGPT: stick to the bottom while the transcript grows, until the user scrolls up.
   const scrollRef = useRef<HTMLDivElement>(null);
+  const transcriptRef = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(true);
+  const follow = useRef({ on: true, top: 0, clickedAt: -Infinity });
+  function followIfAtBottom() { if (atBottom) follow.current.on = true; }
+  /** Growth moves only the end of the transcript, so a smaller scrollTop short of the end means the user scrolled up. */
+  const trackScroll = useCallback((el: HTMLElement) => {
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (gap < 2 || (el.scrollTop > follow.current.top && gap < 80)) follow.current.on = true;
+    else if (el.scrollTop < follow.current.top) follow.current.on = false;
+    follow.current.top = el.scrollTop;
+    return gap < 80;
+  }, []);
+  const scrollToEnd = useCallback((el: HTMLElement) => {
+    el.scrollTop = el.scrollHeight;
+    follow.current.top = el.scrollTop;
+  }, []);
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && atBottom) el.scrollTop = el.scrollHeight;
-  }, [messages, atBottom]);
+    if (!el) return;
+    trackScroll(el);
+    if (follow.current.on) scrollToEnd(el);
+  }, [messages, trackScroll, scrollToEnd]);
+  const hasTranscript = messages.length > 0;
+  useEffect(() => {
+    const el = scrollRef.current;
+    const transcript = transcriptRef.current;
+    if (!hasTranscript || !el || !transcript) return;
+    // Late content (highlighted code, images, a taller composer) changes the size without changing any message.
+    const observer = new ResizeObserver(() => {
+      const near = trackScroll(el);
+      // Keep a section the user just expanded in a settled reply where they opened it.
+      if (!chatStreamingRef.current && performance.now() - follow.current.clickedAt < 300 && el.scrollHeight - el.scrollTop - el.clientHeight >= 2) follow.current.on = false;
+      if (follow.current.on) scrollToEnd(el);
+      setAtBottom(follow.current.on || near);
+    });
+    observer.observe(el);
+    observer.observe(transcript, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [hasTranscript, trackScroll, scrollToEnd]);
 
   const botName = target?.kind === "bot" ? target.name : undefined;
   const liveBotId = target?.kind === "bot" && started ? target.id : null;
@@ -959,10 +1008,7 @@ export function Chat({
           <div
             ref={empty ? undefined : scrollRef}
             className={empty ? "mt-auto w-full max-w-3xl shrink-0" : cn("relative min-h-0 flex-1 overflow-y-auto", overlayHeader && styles.scroller)}
-            onScroll={empty ? undefined : (e) => {
-              const el = e.currentTarget;
-              setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 80);
-            }}
+            onScroll={empty ? undefined : (e) => setAtBottom(trackScroll(e.currentTarget))}
           >
             {empty ? <>
               {target?.kind === "group" ? (
@@ -993,7 +1039,7 @@ export function Chat({
                 <h1 className="mb-7 text-center text-[26px] font-medium tracking-tight text-balance wrap-anywhere sm:text-3xl">{branding.welcomeText}</h1>
               )}
             </> : (
-              <div className={cn("mx-auto w-full max-w-3xl px-4 pb-8 pt-4 md:px-6", bubbles ? "space-y-3" : "space-y-6", overlayHeader && styles.messages)}>
+              <div ref={transcriptRef} onClickCapture={() => { follow.current.clickedAt = performance.now(); }} className={cn("mx-auto w-full max-w-3xl px-4 pb-8 pt-4 md:px-6", bubbles ? "space-y-3" : "space-y-6", overlayHeader && styles.messages)}>
                 <DelegatedApprovals conversationId={conversationId} />
                 {messages.map((m, i) => [
                   <TimeDivider key={`t-${m.id}`} at={m.metadata?.createdAt} previous={i > 0 ? messages[i - 1].metadata?.createdAt : undefined} />,
@@ -1069,6 +1115,7 @@ export function Chat({
                 <button
                   onClick={() => {
                     const el = scrollRef.current;
+                    follow.current.on = true;
                     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
                   }}
                   className="absolute -top-12 left-1/2 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-border bg-bg shadow"
@@ -1100,6 +1147,15 @@ export function Chat({
                 tint={tint}
                 placeholder={target ? (target.kind === "app" ? "Ask anything" : `Message ${target.name}`) : "Select a model or browse bots"}
               />
+              {empty && target?.kind === "app" && !embedded && (
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  {HOME_SUGGESTIONS.map((s) => (
+                    <button key={s.label} onClick={() => composerRef.current?.suggest(s.text, HOME_SUGGESTIONS.map((h) => h.text))} disabled={unavailable || searchPending} className="min-h-11 rounded-full border border-border px-4 py-2 text-sm text-muted hover:bg-hover hover:text-fg focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50">
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              )}
               {empty && target?.kind === "bot" && !!target.starters?.length && (
                 <div className="mt-4 flex flex-wrap justify-center gap-2">
                   {target.starters.map((s) => (

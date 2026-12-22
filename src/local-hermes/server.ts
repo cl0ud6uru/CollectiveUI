@@ -59,6 +59,9 @@ export async function listenController(controller: LocalController) {
   } };
 }
 
+/** How long an event subscriber may leave its socket full before it is dropped. */
+const STREAM_STALL_MS = 30_000;
+
 /** Shared adapter: callers must authorize their runtime/profile binding before dispatch. */
 export async function serveNative(controller: LocalController, bindingId: string, route: string, req: IncomingMessage, res: ServerResponse) {
       controller.assertBinding(bindingId);
@@ -101,21 +104,28 @@ export async function serveNative(controller: LocalController, bindingId: string
       let cursor = Number(req.headers["last-event-id"] ?? 0);
       controller.events(runId, cursor); // validate before starting SSE
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+      let stall: NodeJS.Timeout | undefined;
+      // A full socket pauses the replay until the subscriber catches up, so it cannot grow controller memory.
+      const write = (chunk: string) => {
+        if (!res.write(chunk)) stall = setTimeout(() => res.destroy(), STREAM_STALL_MS);
+        return !stall;
+      };
+      const resume = () => { clearTimeout(stall); stall = undefined; drain(); };
       const drain = () => {
+        if (res.destroyed || res.writableEnded) return;
         let batch:ReturnType<LocalController['events']>;
         try { batch = controller.events(runId, cursor); }
         catch { res.destroy(); return; } // Expired/revoked candidate streams cannot deliver cached private events.
+        if (stall) return;
         for (const event of batch.events) {
           cursor = Number(event._seq);
-          if (!res.write(`id: ${cursor}\ndata: ${JSON.stringify(event)}\n\n`)) {
-            // A slow subscriber reconnects from its last delivered cursor; it cannot grow controller memory.
-            res.destroy(); return;
-          }
+          if (!write(`id: ${cursor}\ndata: ${JSON.stringify(event)}\n\n`)) return;
         }
-        if (batch.ended) res.end();
+        if (batch.ended) { res.end(); stall = setTimeout(() => res.destroy(), STREAM_STALL_MS); }
       };
       controller.changes.on(runId, drain);
-      const heartbeat = setInterval(() => { if (!res.write(": keepalive\n\n")) res.destroy(); }, 10_000);
-      res.once("close", () => { clearInterval(heartbeat); controller.changes.off(runId, drain); });
+      res.on("drain", resume);
+      const heartbeat = setInterval(() => { if (!stall) write(": keepalive\n\n"); }, 10_000);
+      res.once("close", () => { clearInterval(heartbeat); clearTimeout(stall); controller.changes.off(runId, drain); res.off("drain", resume); });
       drain();
 }

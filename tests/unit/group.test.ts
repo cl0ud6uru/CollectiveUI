@@ -21,6 +21,13 @@ describe("resolveMentions", () => {
     expect(resolveMentions("mail bob@writer.com", members)).toEqual([]);
     expect(resolveMentions("@Writers unite", members)).toEqual([]);
   });
+  it("prefers a bot's name over the broadcast keyword it starts with", () => {
+    const named = [{ id: "w", name: "Writer" }, { id: "c", name: "Channel Ops" }, { id: "a", name: "All-Hands Bot" }, { id: "e", name: "Everyone Else" }];
+    expect(resolveMentions("@Channel Ops please draft this", named)).toEqual(["c"]);
+    expect(resolveMentions("@channelops and @All-Hands Bot", named)).toEqual(["c", "a"]);
+    expect(resolveMentions("@everyone else?", named)).toEqual(["e"]);
+    for (const word of ["@channel", "@all", "@everyone, hi"]) expect(resolveMentions(word, named)).toEqual(["w", "c", "a", "e"]);
+  });
 });
 
 describe("group routing", () => {

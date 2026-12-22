@@ -125,7 +125,7 @@ vi.mock("@/lib/llm", () => ({
   userFacingMessage: (err: unknown) => (err as { userFacing?: string } | null)?.userFacing,
 }));
 
-import { agentRuns, aiApps, conversations, messages } from "@/db/schema";
+import { agentRuns, aiApps, conversations, messages, routineRuns, routines } from "@/db/schema";
 import { HttpError } from "@/lib/authz";
 import { ChatGPTNotConnectedError } from "@/lib/llm/chatgpt/errors";
 import { executeRun } from "@/lib/runs/execute";
@@ -461,6 +461,32 @@ describe("executeRun", () => {
     expect(h.pauseRun).toHaveBeenCalledWith(h.tx, expect.objectContaining({ id: "run1" }), HOLDER, resumeState, []);
     expect(h.finalizeRunTx).not.toHaveBeenCalled();
     expect(h.afterRunTransition).toHaveBeenCalledWith(expect.objectContaining({ status: "waiting" }), "waiting", msg, null);
+  });
+
+  it.each([
+    ["a routine", { background: true, routineRunId: "rr1" }, 86_400_000],
+    ["an interactive reply", {}, 0],
+  ])("%s waiting for a person on a native bot stores the right deadline", async (_name, over, windowMs) => {
+    h.claimRun.mockResolvedValue(runRow(over));
+    const msg: PortalUIMessage = { id: "m-asst", role: "assistant", parts: [
+      { type: "tool-remember", toolCallId: "t1", state: "approval-requested", input: {}, approval: { id: "ap1" } } as never] };
+    const native = { deadlineAt: Date.now() + 60_000, sessionVersion: 1, stepsUsed: 1, maxSteps: 5, taskIds: [] };
+    h.runTurn.mockImplementation(async (opts: TurnOptions) => ({ ...fakeTurn(opts, { chunks: [{ type: "start" }, { type: "finish" }], message: msg }), native }));
+    await executeRun("run1");
+    const saved = (h.pauseRun.mock.calls[0][3] as ResumeState).native!;
+    if (!windowMs) return expect(saved).toEqual(native);
+    expect(saved.remainingMs).toBeGreaterThan(50_000);
+    expect(saved.remainingMs).toBeLessThanOrEqual(60_000);
+    expect(saved.deadlineAt - Date.now()).toBeGreaterThan(windowMs - 10_000);
+  });
+
+  it("gives a routine's reply its configured time zone", async () => {
+    h.claimRun.mockResolvedValue(runRow({ background: true, routineRunId: "rr1" }));
+    h.rows.set(routineRuns, [{ routineId: "r1" }]);
+    h.rows.set(routines, [{ timezone: "Pacific/Auckland" }]);
+    useTurn({ chunks: [{ type: "start" }, { type: "finish" }], message: reply("ok") });
+    await executeRun("run1");
+    expect((h.runTurn.mock.calls[0][0] as TurnOptions).timezone).toBe("Pacific/Auckland");
   });
 
   it("a pause without provider state stores none", async () => {

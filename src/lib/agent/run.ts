@@ -44,6 +44,8 @@ export type TurnOptions = {
   background?: boolean;
   /** Runs in the run executor, which can pause at approvals (passed to resolveModel). */
   interactive?: boolean;
+  /** The time zone of the routine this run belongs to. */
+  timezone?: string;
   abortSignal?: AbortSignal;
   /** The durable run executing this turn: recorded on usage events, and handed to providers (resolveModel `run`). */
   run?: RunHandle;
@@ -134,7 +136,7 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
     const userText = lastUser ? partsToText(lastUser.parts) : "";
     const memories = !appAction && !bot?.hermesTeam && !delegated && bot?.executionMode !== "service" && (await memoryEnabled(principal.user.id))
       ? await selectMemories({ userId: principal.user.id, botId: bot?.id ?? null, query: userText, limit: 15, conversationId: conversation.id, usage }).catch(
-          error => { if (error instanceof NativeRunBudgetError) throw error; return []; },
+          error => { if (error instanceof NativeRunBudgetError) throw error; nativeErrorText(error); return []; },
         )
       : [];
 
@@ -166,6 +168,7 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
       skills: toolset.skills,
       delegates: toolset.delegates,
       background,
+      timezone: opts.timezone,
       delegatedBy: delegated?.task.assignerName,
       workspace: toolset.workspace?.description,
     });
@@ -193,7 +196,9 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
     });
     // Sealed reasoning is only replayed to the app, model and account that produced it (see replay.ts).
     const modelHistory = scrubForeignOpenAIMetadata(withFiles, { appId: app.id, providerKind: app.provider, model: app.model, replayKey });
-    const messages = await convertToModelMessages(appResult ? [...modelHistory, appResult] : modelHistory, { tools: toolset.tools, ignoreIncompleteToolCalls: true });
+    // Voice can store a spoken line before the first question, and some providers require the user to speak first.
+    const fromUser = modelHistory.slice(Math.max(0, modelHistory.findIndex((m) => m.role === "user")));
+    const messages = await convertToModelMessages(appResult ? [...fromUser, appResult] : fromUser, { tools: toolset.tools, ignoreIncompleteToolCalls: true });
     const instructions = toModelInstructions(sections, capabilities.instructionStyle);
     const maxSteps = native ? native.maxSteps - native.stepsUsed : bot ? Math.min(bot.maxSteps, toolSettings.maxStepsCap) : 1;
     const { result, stream } = streamAgentReply({
@@ -220,7 +225,7 @@ export async function runTurn(opts: TurnOptions): Promise<TurnResult> {
     throw err;
   });
 
-  const isFirstTurn = !delegated && !opts.continuation && history.length === 1 && conversation.title === "New chat";
+  const isFirstTurn = !delegated && !opts.continuation && history.filter((m) => m.role === "user").length === 1 && conversation.title === "New chat";
   let resolveDone!: (v: Awaited<TurnResult["done"]>) => void;
   const done = new Promise<Awaited<TurnResult["done"]>>((r) => (resolveDone = r));
   const parentId = history.at(-1)?.id ?? null;

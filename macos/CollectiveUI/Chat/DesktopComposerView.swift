@@ -66,7 +66,7 @@ struct DesktopComposerView: View {
                             .font(.caption).foregroundStyle(PortalTheme.muted)
                         }
                         Spacer(minLength: 8)
-                        if model.isStreaming {
+                        if model.canStop {
                             Button(model.isStopping ? "Stopping reply" : "Stop reply", systemImage: "stop.fill", action: model.stop)
                                 .labelStyle(.iconOnly).buttonStyle(.plain)
                                 .frame(width: 36, height: 36)

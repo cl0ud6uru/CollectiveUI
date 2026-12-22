@@ -159,7 +159,7 @@ struct ChatDetailView: View {
             ChatView(app: app, conversationId: id, newChatTarget: target, onOpenSidebar: onOpenSidebar)
                 .id("new-" + id)
         case .some(.bot(let botId, let kind, let nonce)):
-            BotChatOpener(botId: botId, kind: kind, onOpenSidebar: onOpenSidebar)
+            BotChatOpener(botId: botId, kind: kind, nonce: nonce, onOpenSidebar: onOpenSidebar)
                 .id("bot-" + botId + "-" + kind + "-" + nonce)
         case .none:
             VStack(spacing: 0) {
@@ -231,6 +231,7 @@ struct BotChatOpener: View {
     @Environment(AppModel.self) private var app
     let botId: String
     let kind: String
+    let nonce: String
     let onOpenSidebar: () -> Void
     @State private var conversationId: String?
     @State private var errorText: String?
@@ -268,7 +269,9 @@ struct BotChatOpener: View {
         errorText = nil
         do {
             let chatKind = BotChatKind(rawValue: kind) ?? .home
-            conversationId = try await api.openBotChat(botId: botId, kind: chatKind)
+            let id = try await api.openBotChat(botId: botId, kind: chatKind)
+            conversationId = id
+            app.botConversationOpened(id, for: .bot(botId: botId, kind: kind, nonce: nonce))
             if chatKind == .side { await app.refreshShell() }
         } catch {
             if !error.isUnauthorized && !error.isCancellation { errorText = error.localizedDescription }

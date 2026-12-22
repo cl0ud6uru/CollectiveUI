@@ -1,4 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { convertToModelMessages } from "ai";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
@@ -16,6 +17,7 @@ vi.mock("@/db", async () => {
 vi.mock("@/lib/jobs", () => ({ enqueueRun: fixture.enqueue, scheduleMemoryExtraction: vi.fn() }));
 import { db, schema } from "@/db";
 import { loadPrincipal } from "@/lib/auth/groups";
+import { loadMessageRows, pathTo, rowToUIMessage } from "@/lib/chat/store";
 import { commitVoiceBatch, type VoiceBatch } from "@/lib/voice/turn";
 import { prepareVoiceConversation } from "@/lib/voice/conversation";
 import { VOICE_TURN_BYTES } from "@/lib/voice/batches";
@@ -49,6 +51,31 @@ describe("voice transcript and durable bot admission", () => {
     await commitVoiceBatch(fixture.principal!, input);
     const rows = await db.select().from(schema.messages);
     expect(rows.filter(row => row.role === "user").map(row => row.parts)).toEqual([[{ type: "text", text: "Find my saved notes" }]]);
+  });
+
+  it("ends a delegated request with the user's words when the acknowledgment came last", async () => {
+    await db.insert(schema.messages).values([
+      { id: "earlier-user", conversationId: "conversation01", role: "user", parts: [{ type: "text", text: "Hello" }] },
+      { id: "earlier-reply", conversationId: "conversation01", parentId: "earlier-user", role: "assistant", parts: [{ type: "text", text: "Hi" }] },
+    ]);
+    await db.update(schema.conversations).set({ currentLeafId: "earlier-reply" });
+    const result = await commitVoiceBatch(fixture.principal!, batch());
+    const [run] = await db.select().from(schema.agentRuns);
+    const path = pathTo(await loadMessageRows("conversation01"), run.parentMessageId);
+    const model = await convertToModelMessages(path.map(rowToUIMessage));
+    expect(model.map(m => [m.role, m.content])).toEqual([
+      ["user", [{ type: "text", text: "Hello" }]], ["assistant", [{ type: "text", text: "Hi" }]],
+      ["assistant", [{ type: "text", text: "Let me check" }]], ["user", [{ type: "text", text: "Find my saved notes" }]],
+    ]);
+    // A lost response is retried as save-only when the caller has moved on; it must find the same saved batch.
+    expect(await commitVoiceBatch(fixture.principal!, batch(false))).toEqual(result);
+    expect(await db.select().from(schema.messages)).toHaveLength(4);
+  });
+
+  it("keeps the spoken order when nothing is delegated", async () => {
+    await commitVoiceBatch(fixture.principal!, batch(false));
+    const [conversation] = await db.select().from(schema.conversations);
+    expect(pathTo(await loadMessageRows("conversation01"), conversation.currentLeafId).map(row => row.role)).toEqual(["user", "assistant"]);
   });
 
   it("admits a Hermes bot through its existing durable runtime", async () => {

@@ -642,7 +642,9 @@ All come from `src/db/schema.ts`, then `npm run db:generate`, then `npm run db:m
 
 ## Native approval budget checks
 
-Native approval answers check the retained deadline and model-step budget while holding the run row lock, before changing the message or appending decision events. Exhausted direct and delegated replies return a 409 explaining that a new request is needed. Partial delegated answers use the same check. Requeue and execution recheck the budget; approvals never renew the deadline, reset consumed steps, or raise the retained step cap. Hermes continuations keep their own provider lifecycle.
+Native approval answers check the retained deadline and model-step budget while holding the run row lock, before changing the message or appending decision events. Exhausted direct and delegated replies return a 409 explaining that a new request is needed. Partial delegated answers use the same check. Requeue and execution recheck the budget; approvals never reset consumed steps, raise the retained step cap or add execution time. Hermes continuations keep their own provider lifecycle.
+
+For interactive replies and delegated tasks the deadline is absolute, so waiting for a person uses it up. A routine on a native bot runs with nobody watching: when it pauses for approval, the run keeps its remaining execution time in `resume_state.native.remainingMs`, and `native.deadlineAt` becomes the approval's own expiry (`ROUTINE_APPROVAL_TIMEOUT_MS`, 24 hours by default), which the Inbox item states. The continuation check and the sweeper read that same field. Answering restores a deadline of now plus the remaining time. Session version, cancellation, step and token budgets are checked as before. Approvals that were already waiting when this was introduced have no `remainingMs` and keep their original deadline.
 
 ## Rejected durable event batches
 

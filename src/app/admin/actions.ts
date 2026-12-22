@@ -35,6 +35,7 @@ import { activeProviderConnection, assertConnectionTarget, connectionConfig, ope
 import { decodeSecret, sealAppSecret } from "@/lib/llm/secrets";
 import { DEFAULT_IDENTITY_HEADER, newIdentitySecret, sealIdentitySecret, validIdentityHeader } from "@/lib/mcp/identity";
 import { MAX_IMPORT_CHARS, parseMcpConfig } from "@/lib/mcp/import";
+import { unsupportedMcpTools } from "@/lib/mcp/input";
 import { acceptMcpDrift, refreshMcpServer } from "@/lib/mcp/servers";
 import { checkMcpUrl } from "@/lib/mcp/url";
 import { parseHeadersInput } from "@/lib/secret-input";
@@ -379,7 +380,7 @@ export async function testMcpServer(id: string) {
   const r = await refreshMcpServer(id, p.user.id);
   done();
   if (!r.ok) return { ok: false as const, error: r.error };
-  return { ok: true as const, result: r.result, tools: r.tools.map((t) => t.name), drift: r.drift ? { added: r.drift.added, changed: r.drift.changed, removed: r.drift.removed } : null };
+  return { ok: true as const, result: r.result, tools: r.tools.map((t) => t.name), unsupported: unsupportedMcpTools(r.tools), drift: r.drift ? { added: r.drift.added, changed: r.drift.changed, removed: r.drift.removed } : null };
 }
 
 /** Enable needs a captured tool list (Test first); bots only ever see tools from it. */

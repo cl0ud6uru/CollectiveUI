@@ -592,6 +592,13 @@ public struct ConversationSnapshot: Decodable, Hashable, Sendable {
         resume = c.lenient(Bool.self, .resume) ?? false
     }
 
+    /// The active run while it waits for delegated tasks. Its event stream ends until the tasks finish and
+    /// the run is queued again, so `resume` alone doesn't mean there is something to reconnect to.
+    public var waitingRun: RunInfo? {
+        guard resume, let run, run.status == "waiting_tasks" else { return nil }
+        return run
+    }
+
     /// The messages on the path from the root to `initialLeafId`.
     public func displayedThread() -> [UIMessage] {
         return MessageThread.path(rows: initialRows, leafId: initialLeafId).map { $0.message }

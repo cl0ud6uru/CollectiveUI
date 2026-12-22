@@ -4,6 +4,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { Link2, Share } from "lucide-react";
 import { createShareLink, revokeShareLinks } from "@/app/(chat)/actions";
+import { copyText } from "@/components/copy-text";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
 
@@ -23,13 +24,13 @@ export function ShareButton({ conversationId }: { conversationId: string }) {
         description="Anyone in your organization with the link can view a snapshot of this chat up to now. Messages you send after creating the link won't be shared."
       >
         <div className="flex items-center gap-2 rounded-full border border-border p-1.5 pl-4">
-          <span className="flex-1 truncate text-sm text-muted">{url ?? `${typeof window !== "undefined" ? location.origin : ""}/share/…`}</span>
+          <span className="flex-1 select-all truncate text-sm text-muted">{url ?? `${typeof window !== "undefined" ? location.origin : ""}/share/…`}</span>
           {url ? (
             <Button
               size="sm"
               onClick={async () => {
-                await navigator.clipboard.writeText(url);
-                toast.success("Link copied");
+                if (await copyText(url)) toast.success("Link copied");
+                else toast.error("Could not copy the link. Select it and copy it yourself.");
               }}
             >
               Copy link
@@ -44,8 +45,8 @@ export function ShareButton({ conversationId }: { conversationId: string }) {
                   const { token } = await createShareLink(conversationId);
                   const u = `${location.origin}/share/${token}`;
                   setUrl(u);
-                  await navigator.clipboard.writeText(u).catch(() => {});
-                  toast.success("Link created and copied");
+                  if (await copyText(u)) toast.success("Link created and copied");
+                  else toast.warning("Link created, but not copied. Select it and copy it yourself.");
                 } catch {
                   toast.error("Could not create link");
                 } finally {

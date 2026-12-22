@@ -77,6 +77,7 @@ struct ToolPartView: View {
             }
 
             if isAwaitingApproval {
+                approvalInput
                 approvalControls
             }
             if part.state == "output-available", let artifact = WorkspaceArtifact.parse(toolName: part.toolName, output: part.output) {
@@ -204,6 +205,23 @@ struct ToolPartView: View {
         }
         if let reason = part.approval?.reason, !reason.isEmpty {
             DetailBlock(title: "Reason", text: reason)
+        }
+    }
+
+    /// The exact values being approved, readable without opening the raw input.
+    @ViewBuilder
+    private var approvalInput: some View {
+        if let input = part.input, let fields = ApprovalField.fields(for: input), !fields.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(fields) { field in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(field.label).font(.caption).foregroundStyle(.secondary)
+                        Text(field.value).font(.footnote).textSelection(.enabled)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

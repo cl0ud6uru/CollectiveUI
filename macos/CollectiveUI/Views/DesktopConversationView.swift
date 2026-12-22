@@ -14,7 +14,7 @@ struct DesktopConversationView: View {
             case .newChat(let id, let target):
                 DesktopChatView(app: app, conversationId: id, target: target).id(id)
             case .bot(let id, let kind, let nonce):
-                DesktopBotOpener(botId: id, kind: kind).id(id + kind + nonce)
+                DesktopBotOpener(botId: id, kind: kind, nonce: nonce).id(id + kind + nonce)
             case nil:
                 VStack(spacing: 16) {
                     PortalMark(size: 56)

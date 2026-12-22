@@ -24,6 +24,24 @@ import { personalAccount } from '@/personal-codex/accounts';
 import { managedComputerAgent } from '@/lib/computer/agent';
 import { webSessionRegistryEnabled } from '@/lib/auth/web-sessions';
 
+/**
+ * The messages the retained native thread has not received yet, ending with the new prompt. Null when the thread
+ * belongs to another branch. A stopped or failed reply can leave a question unanswered, or answered only by an error
+ * note, and voice saves its own spoken lines, so those may sit between the thread's last message and the prompt; a
+ * real reply the thread never gave may not.
+ */
+function unseenByThread(history: PortalUIMessage[], lastMessageId: string): PortalUIMessage[] | null {
+  const at = history.findIndex(m => m.id === lastMessageId);
+  if (at < 0) return null;
+  if (at === history.length - 1) return history.slice(-1); // the stopped question is being answered again
+  const unseen = history.slice(at + 1);
+  if (unseen.slice(0, -1).some(m => m.role !== 'user' && !m.metadata?.voiceSessionId && !m.parts.every(p => p.type === 'data-run-error'))) return null;
+  return unseen.filter(m => m.role === 'user');
+}
+
+const transcriptOf = (history: PortalUIMessage[]) =>
+  JSON.stringify(history.map(m => ({ role: m.role, text: m.parts.filter(p => p.type === 'text').map(p => p.text).join('\n') })));
+
 export async function runCodexTurn(opts: TurnOptions): Promise<TurnResult> {
   if (!opts.bot || !opts.run?.holder || !opts.persist || !opts.responseMessageId || opts.continuation || opts.background || opts.delegation ||
     opts.conversation.userId !== opts.principal.user.id || opts.bot.executionMode !== 'caller' || opts.run.segment !== 0)
@@ -31,14 +49,17 @@ export async function runCodexTurn(opts: TurnOptions): Promise<TurnResult> {
   if (opts.history.some(m => m.parts.some(p => p.type === 'file'))) throw new HttpError(409, CODEX_DIRECT_ONLY);
   const raw = opts.app.providerConfig ?? {};
   const policy = CodexPolicySchema.parse({ funding: raw.funding, model: raw.model, effort: raw.effort });
-  const transcript = JSON.stringify(opts.history.map(m => ({ role: m.role, text: m.parts.filter(p => p.type === 'text').map(p => p.text).join('\n') })));
+  const transcript = transcriptOf(opts.history);
   if (transcript.length > 200000) throw new HttpError(409, 'This chat is too long for the Codex pilot. Start a new chat.');
   const runtime = await callerRuntime(opts.principal.user.id, policy.funding, { synchronize: true });
   assertRuntimeOwner(runtime, opts.principal.user);
   if (!runtime.managed && opts.history.some(m => m.parts.some(p => p.type.startsWith('tool-') || p.type === 'dynamic-tool')))
     throw new HttpError(409, CODEX_DIRECT_ONLY);
   const [retained] = runtime.managed ? await db.select().from(codexThreads).where(and(eq(codexThreads.conversationId, opts.conversation.id), eq(codexThreads.userId, runtime.ownerId))) : [];
-  if (retained && (retained.binding !== binding(runtime) || retained.appId !== opts.app.id || retained.lastMessageId !== opts.history.at(-2)?.id))
+  // No last message means nothing was ever sent to the native thread, so the next turn starts a new one.
+  const resumed = retained?.lastMessageId ? retained : undefined;
+  const unseen = resumed ? unseenByThread(opts.history, resumed.lastMessageId!) : null;
+  if (retained && (retained.binding !== binding(runtime) || retained.appId !== opts.app.id || (resumed && !unseen)))
     throw new HttpError(409, 'This Codex chat belongs to a different account, bot revision or conversation branch. Start a new chat.');
   const connectedAccount = runtime.managed ? await personalAccount(runtime.ownerId) : undefined;
   const computerAgent = runtime.managed && connectedAccount?.credentialBinding === runtime.credentialBinding &&
@@ -86,10 +107,11 @@ export async function runCodexTurn(opts: TurnOptions): Promise<TurnResult> {
         signal.throwIfAborted();
         client = await CodexClient.connect(runtime);
         await executeCodexSession(client, runtime, policy,
-          runtime.managed && retained ? opts.history.at(-1)!.parts.filter(p => p.type === 'text').map(p => p.text).join('\n') : `Conversation transcript (JSON). Respond to the last user message.\n${transcript}`,
+          unseen?.length === 1 ? unseen[0].parts.filter(p => p.type === 'text').map(p => p.text).join('\n')
+            : `Conversation transcript (JSON). Respond to the last user message.\n${unseen ? transcriptOf(unseen) : transcript}`,
           [opts.bot!.instructions, opts.bot!.boundaries, runtime.managed ? 'Execute useful commands and file edits inside your personal workspace. Protected auth storage and external tools are unavailable. Permission expansion requires review; this pilot permits decline or stop only.' : 'This is a text-only CollectiveUI session. Do not invoke tools or request approvals.',
             computerAgent ? 'The account-owned computer is available through the computer tools. Use screenshots and bounded click, type, key, and scroll actions when useful. If a sign-in, secret, or sensitive account decision is required, pause and ask the user; never ask them to send passwords, codes, or secrets in chat. Human takeover pauses computer input until control is released.' : 'No computer tools are available in this session.'].filter(Boolean).join('\n\n'), {
-            resumeThreadId: retained?.threadId, clientMessageId: opts.run!.id, baselineUsage: retained?.tokenTotals,
+            resumeThreadId: resumed?.threadId, clientMessageId: opts.run!.id, baselineUsage: resumed?.tokenTotals,
             computerAgent, authorizeComputerCall,
             totalUsage: u => { tokenTotals = u; },
             authorizeAccount: async identity => {
@@ -117,7 +139,12 @@ export async function runCodexTurn(opts: TurnOptions): Promise<TurnResult> {
               if (runtime.managed && values.threadId) await db.insert(codexThreads).values({ conversationId: opts.conversation.id,
                 userId: runtime.ownerId, binding: binding(runtime), appId: opts.app.id, threadId: values.threadId, lastMessageId: retained?.lastMessageId ?? null })
                 .onConflictDoUpdate({ target: codexThreads.conversationId, set: { threadId: values.threadId, updatedAt: new Date() } });
-              if (values.phase === 'dispatching') dispatched = true;
+              if (values.phase === 'dispatching') {
+                // The thread may hold this question from here on, even if no reply to it is ever saved.
+                if (runtime.managed) await db.update(codexThreads).set({ lastMessageId: opts.history.at(-1)!.id, updatedAt: new Date() })
+                  .where(and(eq(codexThreads.conversationId, opts.conversation.id), eq(codexThreads.binding, binding(runtime))));
+                dispatched = true;
+              }
             },
             tool: (item, phase) => {
               let part = responseMessage.parts.find(p => p.type === 'dynamic-tool' && p.toolCallId === item.id) as DynamicToolUIPart | undefined;
@@ -197,7 +224,8 @@ export async function runCodexTurn(opts: TurnOptions): Promise<TurnResult> {
             background: true }, { error });
           // A dispatched error does not invalidate cumulative counters already observed.
           // Undefined is omitted by Drizzle, preserving the prior (possibly unknown) baseline.
-          if (runtime.managed) await db.update(codexThreads).set({ lastMessageId: responseMessage.id, tokenTotals, updatedAt: new Date() })
+          // An empty reply is not saved as an answer, so the thread stays at the last message it received.
+          if (runtime.managed) await db.update(codexThreads).set({ ...(responseMessage.parts.length ? { lastMessageId: responseMessage.id } : {}), tokenTotals, updatedAt: new Date() })
             .where(and(eq(codexThreads.conversationId, opts.conversation.id), eq(codexThreads.binding, binding(runtime))));
         } catch { error = 'The Codex response could not be saved.'; }
         emit({ type: 'finish', finishReason: error ? 'error' : 'stop' }); if (!closed) controller.close(); closed = true;

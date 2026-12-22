@@ -151,7 +151,7 @@ struct ComposerView: View {
     }
 
     private var showsSendButton: Bool {
-        model.isStreaming || model.isUploading || model.isExecutingCommand || !model.composerText.isEmpty || !model.attachments.isEmpty
+        model.canStop || model.isUploading || model.isExecutingCommand || !model.composerText.isEmpty || !model.attachments.isEmpty
     }
 
     private var dictationButton: some View {
@@ -178,25 +178,25 @@ struct ComposerView: View {
 
     private var sendButton: some View {
         Button {
-            if model.isStreaming { model.stop() } else { send() }
+            if model.canStop { model.stop() } else { send() }
         } label: {
             Group {
                 if model.isUploading || model.isStopping || model.isExecutingCommand {
                     ProgressView().tint(PortalTheme.onInk)
                 } else {
-                    Image(systemName: model.isStreaming ? "stop.fill" : "arrow.up")
-                        .font(.system(size: model.isStreaming ? 13 : 18, weight: .semibold))
+                    Image(systemName: model.canStop ? "stop.fill" : "arrow.up")
+                        .font(.system(size: model.canStop ? 13 : 18, weight: .semibold))
                 }
             }
             .foregroundStyle(sendColors.foreground)
             .frame(width: 34, height: 34)
-            .background(sendColors.background.opacity(model.isStreaming || model.canSend ? 1 : 0.3), in: Circle())
+            .background(sendColors.background.opacity(model.canStop || model.canSend ? 1 : 0.3), in: Circle())
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(model.isStreaming ? model.isStopping : !model.canSend)
-        .accessibilityLabel(model.isStreaming ? "Stop" : "Send")
+        .disabled(model.canStop ? model.isStopping : !model.canSend)
+        .accessibilityLabel(model.canStop ? "Stop" : "Send")
     }
 
     private var sendColors: (background: Color, foreground: Color) {

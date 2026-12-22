@@ -18,7 +18,7 @@ import { insertMessage, rowToUIMessage, setCurrentLeaf, updateMessageParts, upda
 import { newId } from "@/lib/ids";
 import { enqueueRun } from "@/lib/jobs";
 import { afterRunTransition } from "./hooks";
-import { NATIVE_BUDGET_EXHAUSTED, nativeContinuationExhausted } from "./native-budget";
+import { NATIVE_BUDGET_EXHAUSTED, nativeContinuationExhausted, nativeExhaustedText } from "./native-budget";
 import { lockUserRuns } from "./lock";
 import { recordBotSendTx } from "@/lib/bots/recent-use";
 import { snapshotHermesSettings } from "./hermes-context";
@@ -282,7 +282,7 @@ export async function continueRun(i: { principal: Principal; conversation: Conve
   });
   if (result.expired) {
     await afterNativeApprovalExpired(result.expired);
-    throw new HttpError(409, NATIVE_BUDGET_EXHAUSTED);
+    throw new HttpError(409, result.expired.run.error ?? NATIVE_BUDGET_EXHAUSTED);
   }
   await enqueueOrFail(result.run);
   return result.run;
@@ -370,9 +370,10 @@ async function finishUnstartedRunTx(tx: Tx, cur: AgentRun, to: { status: "cancel
 /** No decision or tool execution is accepted once a native approval can no longer resume. */
 export async function expireNativeApprovalTx(tx: Tx, run: AgentRun) {
   if (run.status !== "waiting" || !nativeContinuationExhausted(run.resumeState as ResumeState | null)) return null;
+  const error = nativeExhaustedText(run.resumeState as ResumeState | null);
   const expired = await finishUnstartedRunTx(tx, run, run.cancelRequestedAt
     ? { status: "cancelled" }
-    : { status: "failed", error: NATIVE_BUDGET_EXHAUSTED, deniedReason: NATIVE_BUDGET_EXHAUSTED });
+    : { status: "failed", error, deniedReason: error });
   if (expired.message) {
     await logToolCalls({ runId: run.id, conversationId: run.conversationId, userId: run.userId, botId: run.botId }, expired.message, tx);
   }

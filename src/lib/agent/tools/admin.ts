@@ -63,7 +63,7 @@ export function adminTools(ctx: AgentCtx): ToolEntry[] {
       execute: guarded("admin_update_bot", (p, i: z.output<typeof architectBotUpdateInput>, signal) => updateArchitectBot(ctx, p, i, signal)),
     }) },
     { name: "admin_assign_bot_tools", key: ADMIN_TOOL_KEY, sensitive: true, grantable: false, tool: tool({
-      description: "Replace an ordinary caller bot's built-in tool-group assignments, including Skills. Read admin_get_bot first and pass its exact revision. Each selected group and approval mode requires approval; MCP assignments are preserved and cannot be edited here. Returns verified saved state.",
+      description: "Replace an ordinary caller bot's built-in tool-group assignments, including Skills. Read admin_get_bot first and pass its exact revision. Each selected group and approval mode requires approval; MCP assignments are preserved and cannot be edited here. Per-tool choices (toolApprovals) of a group you list again are kept; a stricter group mode removes its per-tool \"auto\" choices, and leaving a group out removes all of its choices. Tell the administrator when that happens. Returns verified saved state.",
       inputSchema: architectBotToolsInput,
       execute: guarded("admin_assign_bot_tools", (p, i: z.output<typeof architectBotToolsInput>, signal) => assignArchitectBotTools(ctx, p, i, signal)),
     }) },
@@ -118,7 +118,7 @@ export function adminTools(ctx: AgentCtx): ToolEntry[] {
       execute: guarded("admin_list_bots", (p, i: z.output<typeof search>) => adminListBots(p, i)),
     })),
     entry("admin_get_bot", tool({
-      description: "One bot's full configuration: instructions, tools and approval modes, delegates, audience, MCP grants and routines.",
+      description: "One bot's full configuration: instructions, tools and approval modes (toolApprovals are per-tool choices that override the group mode), delegates, audience, MCP grants and routines.",
       inputSchema: z.object({ botId: z.string().min(1).max(128) }),
       execute: guarded("admin_get_bot", (p, i: { botId: string }) => adminGetBot(p, i.botId)),
     })),

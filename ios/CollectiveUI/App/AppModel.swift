@@ -42,6 +42,8 @@ final class AppModel {
     var sessionInfo: SessionInfo? = nil
     private(set) var settingsAccess = SettingsSessionAccess()
     var selection: ChatRoute? = nil
+    /// The conversation a `.bot` route resolved to; the route itself names only the bot.
+    @ObservationIgnored private var openedBotChat: (route: ChatRoute, conversationId: String)?
     var banner: Banner? = nil
     var isSigningIn: Bool = false
 
@@ -496,6 +498,12 @@ final class AppModel {
         selection = .conversation(id)
     }
 
+    /// Reported by the bot opener, so archiving or deleting that conversation can close it.
+    func botConversationOpened(_ id: String, for route: ChatRoute) {
+        guard selection == route else { return }
+        openedBotChat = (route, id)
+    }
+
     func setPinned(_ conversation: ConversationSummary, pinned: Bool) async {
         await mutateConversation { api in
             try await api.updateConversation(id: conversation.id, pinned: pinned)
@@ -528,9 +536,14 @@ final class AppModel {
     }
 
     private func deselect(_ conversationId: String) {
-        if case .conversation(let selectedId)? = selection, selectedId == conversationId {
-            selection = nil
+        let openId: String?
+        switch selection {
+        case .conversation(let id): openId = id
+        case .newChat(let id, _): openId = id
+        case .bot: openId = openedBotChat?.route == selection ? openedBotChat?.conversationId : nil
+        case nil: openId = nil
         }
+        if openId == conversationId { selection = nil }
     }
 
     @discardableResult

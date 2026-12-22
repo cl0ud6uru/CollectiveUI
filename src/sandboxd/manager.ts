@@ -12,7 +12,7 @@ import type { ErrorCode, ExecRequest, Health, Isolation, Runtime, SandboxState }
 import { EXEC_ID_RE, REF_RE } from "./protocol/types.ts";
 import { containerName, containerSpec, execSpec, LABEL_INSTANCE, LABEL_KIND, LABEL_PROFILE, LABEL_SANDBOX, LABEL_SPEC, specHash, volumeName, volumeSpec } from "./spec.ts";
 import { effectiveProfileLimits, getWorkspaceRuntimeProfile, LEGACY_PROFILE_KEY, WORKSPACE_PROFILES } from "./profiles.ts";
-import { TemplateError, killRun, workspaceExec } from "./templates.ts";
+import { EXEC_GRACE_SECONDS, TemplateError, killRun, workspaceExec } from "./templates.ts";
 
 const STATUS: Record<ErrorCode, number> = {
   unauthorized: 401,
@@ -378,7 +378,7 @@ export class Manager {
     let argv: string[];
     try {
       // run-agent's own timer fires a little later than ours, as a backstop.
-      argv = workspaceExec({ execId: req.execId, command: req.command, cwd: req.cwd, env: req.env, timeoutSec: Math.ceil(timeoutMs / 1000) + 5 });
+      argv = workspaceExec({ execId: req.execId, command: req.command, cwd: req.cwd, env: req.env, timeoutSec: Math.ceil(timeoutMs / 1000) + EXEC_GRACE_SECONDS });
     } catch (err) {
       if (err instanceof TemplateError) throw new SandboxdError("bad_request", err.message);
       throw err;

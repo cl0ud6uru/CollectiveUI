@@ -49,7 +49,10 @@ struct DesktopRecoveryView: View {
                 }
                 Button(model.retryOriginalMessageTitle, action: model.retryOriginalMessage).accessibilityIdentifier("chat.retryOriginal")
             }
-            if model.hasDetachedReply {
+            if model.isWaitingForTasks {
+                ProgressView("Waiting for delegated tasks…").controlSize(.small)
+                    .accessibilityIdentifier("chat.waitingForTasks")
+            } else if model.hasDetachedReply {
                 Button("Reconnect to Reply", action: model.resume).accessibilityIdentifier("chat.reconnect")
             }
             if let error = model.delegateApprovalError { Text(error).foregroundStyle(.red) }

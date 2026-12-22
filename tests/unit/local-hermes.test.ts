@@ -310,9 +310,12 @@ describe("Local Hermes native pilot", () => {
     const run = begin("approve", "receipt-approval");
     await until(() => controller.getRun(run).status === "waiting_for_approval");
     const request = controller.events(run, 0).events.find(e => e.event === "approval.request")!;
+    // Status alone must be enough to show the card after a lost event stream.
+    expect(controller.getRun(run).approval).toMatchObject({ event: "approval.request", request_id: request.request_id, tool_id: request.tool_id, command: request.command });
     expect(() => controller.approve(run, { request_id: request.request_id, choice: "always" })).toThrow();
     expect(() => controller.approve("run_forged", { request_id: request.request_id, choice: "once" })).toThrow("expired");
-    controller.approve(run, { request_id: request.request_id, choice: "once" }); await settled(run);
+    controller.approve(run, { request_id: request.request_id, choice: "once" });
+    expect(controller.getRun(run).approval).toBeUndefined(); await settled(run);
     expect(() => controller.approve(run, { request_id: request.request_id, choice: "once" })).toThrow("expired");
     expect(await readFile(path.join(config.profileHome, "fixture-approvals.jsonl"), "utf8")).toContain('"choice": "once"');
   });

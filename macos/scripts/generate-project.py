@@ -14,7 +14,7 @@ SHARED = [
     'Support/BotArtworkCache.swift', 'Support/PortalTheme.swift',
     'Demo/DemoPetArt.swift',
 ]
-SHARED_TESTS = ['SessionAndDraftTests.swift', 'ChatLifecycleTests.swift', 'ChatRecoveryTests.swift', 'AuthenticationTests.swift', 'BotArtworkTests.swift']
+SHARED_TESTS = ['SessionAndDraftTests.swift', 'ChatLifecycleTests.swift', 'ChatRecoveryTests.swift', 'DelegatedWaitTests.swift', 'AuthenticationTests.swift', 'BotArtworkTests.swift']
 
 
 def identifier(name):
